@@ -1,8 +1,11 @@
 bot_settings.json
 local_music_bot.log
 
-# Python cache and environments
+# Python cache, build artifacts, and environments
 __pycache__/
 *.py[cod]
 *$py.class
 venv/
+.venv/
+build/
+dist/

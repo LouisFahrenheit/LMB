@@ -6,7 +6,7 @@
 from pathlib import Path
 
 import discord
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 block_cipher = None
 
@@ -22,12 +22,24 @@ if not _discord_opus_datas:
     )
 
 _qd, _qb, _qh = collect_all("PyQt6")
+_extra_datas = []
+_extra_binaries = []
+_extra_hidden = collect_submodules("lmb")
+
+for _opt_pkg in ("davey", "audioop"):
+    try:
+        _od, _ob, _oh = collect_all(_opt_pkg)
+        _extra_datas += list(_od)
+        _extra_binaries += list(_ob)
+        _extra_hidden += list(_oh)
+    except Exception:
+        pass
 
 a = Analysis(
     ["Local_Music_Bot.pyw"],
     pathex=[],
-    binaries=list(_qb),
-    datas=[("icon.ico", ".")] + list(_qd) + _discord_opus_datas,
+    binaries=list(_qb) + _extra_binaries,
+    datas=[("icon.ico", ".")] + list(_qd) + _discord_opus_datas + _extra_datas,
     hiddenimports=[
         "discord.ext.commands",
         "discord.app_commands",
@@ -39,7 +51,8 @@ a = Analysis(
         "nacl.bindings",
         "_cffi_backend",
     ]
-    + list(_qh),
+    + list(_qh)
+    + _extra_hidden,
     hookspath=["."],
     hooksconfig={},
     runtime_hooks=[],
