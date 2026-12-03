@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-from PyQt6.QtCore import Qt, QTimer, QThread, QUrl, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, QThread, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
     QBrush,
@@ -78,6 +78,50 @@ SINGLE_INSTANCE_KEY = "LocalMusicBot_SingleInstance_v1"
 CONTROL_H = 28
 LABEL_COL_W = 180
 ACTION_BTN_W = 98
+
+
+def _reveal_file_in_explorer(file_path: str) -> None:
+    norm_path = os.path.abspath(os.path.normpath(file_path.replace("/", os.sep)))
+    if not os.path.exists(norm_path):
+        raise FileNotFoundError(norm_path)
+    if sys.platform == "win32":
+        if os.path.isdir(norm_path):
+            os.startfile(norm_path)
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            ole32 = ctypes.windll.ole32
+            shell32 = ctypes.windll.shell32
+            ole32.CoInitialize(None)
+
+            il_create = shell32.ILCreateFromPathW
+            il_create.argtypes = [wintypes.LPCWSTR]
+            il_create.restype = ctypes.c_void_p
+
+            il_free = shell32.ILFree
+            il_free.argtypes = [ctypes.c_void_p]
+            il_free.restype = None
+
+            sh_open = shell32.SHOpenFolderAndSelectItems
+            sh_open.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.DWORD]
+            sh_open.restype = ctypes.c_long
+
+            pidl = il_create(norm_path)
+            if pidl:
+                try:
+                    if sh_open(pidl, 0, None, 0) == 0:
+                        return
+                finally:
+                    il_free(pidl)
+        except Exception:
+            pass
+        subprocess.Popen(f'explorer.exe /select,"{norm_path}"')
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", norm_path])
+    else:
+        subprocess.Popen(["xdg-open", os.path.dirname(norm_path)])
 
 
 def _status_dot_pixmap(color_hex: str, diameter: int = 9) -> QPixmap:
@@ -250,6 +294,121 @@ class CustomAction(QWidgetAction):
             """
         )
         return widget
+
+
+class VolumeSlider(QSlider):
+    """Плавный векторный регулятор громкости без обрезания ручки Qt QSS и с кликом в любую точку."""
+
+    PAD_X = 11.0
+    TRACK_H = 5.0
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.setFixedHeight(26)
+        self.setMinimumWidth(90)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
+        self._hovered = False
+        self._dragging = False
+
+    def _x_to_val(self, x: float) -> int:
+        span = max(1.0, self.width() - 2.0 * self.PAD_X)
+        ratio = max(0.0, min(1.0, (x - self.PAD_X) / span))
+        return int(round(self.minimum() + ratio * (self.maximum() - self.minimum())))
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self.setValue(self._x_to_val(event.position().x()))
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.setValue(self._x_to_val(event.position().x()))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        delta = event.angleDelta().y()
+        if delta != 0:
+            step = 2 if delta > 0 else -2
+            self.setValue(max(self.minimum(), min(self.maximum(), self.value() + step)))
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        w = float(self.width())
+        h = float(self.height())
+        cy = h / 2.0
+        left = self.PAD_X
+        right = max(left + 1.0, w - self.PAD_X)
+        span = right - left
+
+        val_span = max(1, self.maximum() - self.minimum())
+        ratio = max(0.0, min(1.0, (self.value() - self.minimum()) / val_span))
+        tx = left + ratio * span
+
+        # Незаполненная дорожка
+        track_rect = QRectF(left, cy - self.TRACK_H / 2.0, span, self.TRACK_H)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor("#434343")))
+        p.drawRoundedRect(track_rect, self.TRACK_H / 2.0, self.TRACK_H / 2.0)
+
+        # Заполненная часть дорожки
+        fill_w = tx - left
+        if fill_w > 0.5:
+            fill_rect = QRectF(left, cy - self.TRACK_H / 2.0, fill_w, self.TRACK_H)
+            grad = QLinearGradient(left, cy, right, cy)
+            grad.setColorAt(0.0, QColor("#1565C0"))
+            grad.setColorAt(1.0, QColor("#42A5F5"))
+            p.setBrush(QBrush(grad))
+            p.drawRoundedRect(fill_rect, self.TRACK_H / 2.0, self.TRACK_H / 2.0)
+
+        # Мягкое свечение вокруг кружка при наведении / перетаскивании
+        active = self._hovered or self._dragging
+        if active:
+            p.setBrush(QBrush(QColor(33, 150, 243, 58)))
+            p.drawEllipse(QPointF(tx, cy), 10.0, 10.0)
+
+        # Внешнее акцентное кольцо кружка
+        ring_r = 7.2 if active else 6.6
+        ring_col = QColor("#42A5F5") if active else QColor("#2196F3")
+        if self.value() <= 0 and not active:
+            ring_col = QColor("#757575")
+        p.setBrush(QBrush(ring_col))
+        p.drawEllipse(QPointF(tx, cy), ring_r, ring_r)
+
+        # Внутреннее светлое ядро кружка
+        core_r = 4.4 if active else 4.0
+        p.setBrush(QBrush(QColor("#ffffff") if active else QColor("#f0f0f0")))
+        p.drawEllipse(QPointF(tx, cy), core_r, core_r)
+        p.end()
 
 
 class SpectrumWidget(QWidget):
@@ -1103,37 +1262,10 @@ class MainWindow(QMainWindow):
         self.mute_btn.clicked.connect(self.toggle_mute)
         transport_bar.addWidget(self.mute_btn)
 
-        self.volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.volume_slider = VolumeSlider()
         self.volume_slider.setRange(0, 100)
         self.volume_slider.setValue(int(round(self.config.volume * 100)))
-        self.volume_slider.setCursor(Qt.CursorShape.PointingHandCursor)
         self.volume_slider.valueChanged.connect(self.update_volume)
-        self.volume_slider.setStyleSheet(
-            """
-            QSlider::groove:horizontal {
-                border: none;
-                height: 6px;
-                background: #444444;
-                border-radius: 3px;
-            }
-            QSlider::sub-page:horizontal {
-                background: #2196F3;
-                border-radius: 3px;
-            }
-            QSlider::handle:horizontal {
-                background: #ececec;
-                border: 2px solid #2196F3;
-                width: 12px;
-                height: 12px;
-                margin: -5px 0;
-                border-radius: 7px;
-            }
-            QSlider::handle:horizontal:hover {
-                background: #ffffff;
-                border-color: #64B5F6;
-            }
-            """
-        )
         transport_bar.addWidget(self.volume_slider, 1)
 
         self.volume_label = QLabel(f"{int(round(self.config.volume * 100))}%")
@@ -2183,13 +2315,7 @@ class MainWindow(QMainWindow):
 
     def show_in_folder(self, file_path: str) -> None:
         try:
-            folder_path = os.path.dirname(file_path)
-            if sys.platform == "win32":
-                os.startfile(folder_path)
-            elif sys.platform == "darwin":
-                subprocess.run(["open", folder_path])
-            else:
-                subprocess.run(["xdg-open", folder_path])
+            _reveal_file_in_explorer(file_path)
         except Exception as err:
             self.log_message(f"{self.tr.t('error')}: {str(err)}", is_error=True)
 
@@ -2609,7 +2735,7 @@ class MainWindow(QMainWindow):
             return
         p_norm = os.path.normpath(p.replace("/", os.sep))
         if os.path.isfile(p_norm):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(p_norm)))
+            self.show_in_folder(p_norm)
             return
         if os.path.isdir(p_norm):
             QDesktopServices.openUrl(QUrl.fromLocalFile(p_norm))
@@ -2617,7 +2743,7 @@ class MainWindow(QMainWindow):
         name = os.path.basename(p_norm)
         resolved = shutil.which(name) if name else None
         if resolved and os.path.isfile(resolved):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(os.path.normpath(resolved))))
+            self.show_in_folder(resolved)
             return
         QMessageBox.warning(self, self.tr.t("error"), self.tr.t("ffmpeg_open_failed"))
 
@@ -2626,7 +2752,7 @@ class MainWindow(QMainWindow):
         if p:
             p_norm = os.path.normpath(p.replace("/", os.sep))
             if os.path.isfile(p_norm):
-                QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(p_norm)))
+                self.show_in_folder(p_norm)
                 return
         QMessageBox.warning(self, self.tr.t("error"), self.tr.t("folder_not_found"))
 
@@ -2635,7 +2761,7 @@ class MainWindow(QMainWindow):
         if p:
             p_norm = os.path.normpath(p.replace("/", os.sep))
             if os.path.isfile(p_norm):
-                QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(p_norm)))
+                self.show_in_folder(p_norm)
                 return
         QMessageBox.warning(self, self.tr.t("error"), self.tr.t("folder_not_found"))
 

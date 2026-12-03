@@ -12,7 +12,7 @@ class Translator:
                 "time_total": "Всего",
                 "bot_running": "Запущен",
                 "bot_stopped_status": "Остановлен",
-                "sleeping_status": "Ожидание людей",
+                "sleeping_status": "Ожидание",
 
                 # Кнопки управления
                 "start": "СТАРТ",
@@ -393,7 +393,7 @@ class Translator:
                 "empty_ch_action_lbl": "Пустой канал:",
                 "empty_ch_none": "Ничего не делать",
                 "empty_ch_pause": "Пауза в канале",
-                "empty_ch_sleep": "Сон (выйти и ждать людей)",
+                "empty_ch_sleep": "Сон (выйти и ждать)",
                 "empty_ch_disconnect": "Отключиться совсем",
                 "empty_ch_timeout_lbl": "через (мин):",
                 "empty_ch_hint": "Пауза / Сон: бот продолжит автоматически, когда кто-то вернётся в канал",
@@ -464,7 +464,7 @@ class Translator:
                 "time_total": "Total",
                 "bot_running": "Running",
                 "bot_stopped_status": "Stopped",
-                "sleeping_status": "Waiting for users",
+                "sleeping_status": "Waiting",
 
                 # Кнопки управления
                 "start": "START",
@@ -845,7 +845,7 @@ class Translator:
                 "empty_ch_action_lbl": "Empty channel:",
                 "empty_ch_none": "Do nothing",
                 "empty_ch_pause": "Pause in channel",
-                "empty_ch_sleep": "Sleep (leave & wait for users)",
+                "empty_ch_sleep": "Sleep (leave & wait)",
                 "empty_ch_disconnect": "Disconnect permanently",
                 "empty_ch_timeout_lbl": "after (min):",
                 "empty_ch_hint": "Pause / Sleep: resumes automatically when someone joins the channel",
@@ -881,7 +881,7 @@ class Translator:
                 "log_channel_empty": "Channel «{}» empty — action in {} min",
                 "log_user_returned": "{} returned to «{}» — timer cancelled",
                 "log_resuming": "Resuming — {} in channel «{}»",
-                "log_sleep_waiting": "Channel «{}» is empty — waiting for users",
+                "log_sleep_waiting": "Channel «{}» is empty — waiting",
                 "log_sleep_waking": "{} joined «{}» — waking up",
                 "log_empty_sleep": "Channel «{}» empty {} min — entering sleep mode",
                 "log_discord_error": "Discord error in {}: {}",

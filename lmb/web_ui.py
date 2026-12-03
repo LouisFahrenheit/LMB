@@ -108,10 +108,10 @@ _WEB_HTML = r"""<!DOCTYPE html>
   .mute-btn.muted{color:#ff7878}
   .mute-btn svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 
-  .vol-slider{-webkit-appearance:none;appearance:none;flex:1;min-width:60px;height:6px;border-radius:3px;background:#444;outline:none;cursor:pointer}
-  .vol-slider::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:#ececec;border:2px solid var(--acc);cursor:pointer;transition:transform .1s}
-  .vol-slider::-webkit-slider-thumb:hover{background:#fff;transform:scale(1.1)}
-  .vol-slider::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:#ececec;border:2px solid var(--acc);cursor:pointer}
+  .vol-slider{-webkit-appearance:none;appearance:none;flex:1;min-width:60px;height:5px;margin:8px 2px;border-radius:3px;background:#444;outline:none;cursor:pointer}
+  .vol-slider::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:#f2f2f2;border:2.5px solid var(--acc);cursor:pointer;transition:transform .12s,box-shadow .12s}
+  .vol-slider::-webkit-slider-thumb:hover{background:#fff;border-color:var(--acc-bright);box-shadow:0 0 0 4px rgba(33,150,243,.22)}
+  .vol-slider::-moz-range-thumb{width:11px;height:11px;border-radius:50%;background:#f2f2f2;border:2.5px solid var(--acc);cursor:pointer}
   .vol-pct{font-family:Consolas,monospace;font-size:12px;font-weight:700;color:var(--acc-bright);min-width:36px;text-align:right}
 
   /* Events Card */
@@ -306,7 +306,7 @@ const WEB_STR={
     events:'События',
     running:'Запущен',
     stopped:'Остановлен',
-    sleep:'Ожидание людей',
+    sleep:'Ожидание',
     autoOn:'Авто: вкл',
     autoOff:'Авто: выкл',
     shuffle:'Перемешивание',
@@ -345,7 +345,7 @@ const WEB_STR={
     events:'Events',
     running:'Running',
     stopped:'Stopped',
-    sleep:'Waiting for users',
+    sleep:'Waiting',
     autoOn:'Auto: on',
     autoOff:'Auto: off',
     shuffle:'Shuffle',

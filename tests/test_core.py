@@ -304,6 +304,25 @@ class CoreLogicTests(unittest.TestCase):
         snap2 = bt.build_queue_snapshot(1)
         self.assertEqual([x["name"] for x in snap2["auto_items"]], ["Alpha", "Gamma"])
 
+    def test_reveal_file_in_explorer_fallback_and_missing(self):
+        from lmb.gui import _reveal_file_in_explorer
+
+        with self.assertRaises(FileNotFoundError):
+            _reveal_file_in_explorer("Z:/nonexistent_dir_12345/missing.mp3")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tricky = os.path.join(tmp, "Earth, Wind & Fire - Track.mp3")
+            with open(tricky, "wb") as fh:
+                fh.write(b"x")
+            with patch("ctypes.windll.shell32.ILCreateFromPathW", return_value=0), patch(
+                "lmb.gui.subprocess.Popen"
+            ) as mock_popen:
+                _reveal_file_in_explorer(tricky.replace("\\", "/"))
+                mock_popen.assert_called_once()
+                cmd = mock_popen.call_args[0][0]
+                self.assertIn("/select,", cmd)
+                self.assertIn("Earth, Wind & Fire - Track.mp3", cmd)
+
 
 class SleepStateMachineTests(unittest.IsolatedAsyncioTestCase):
     async def test_sleep_preserves_user_queue_and_wakes_on_human_join(self):
