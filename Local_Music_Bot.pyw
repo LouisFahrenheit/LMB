@@ -5,7 +5,6 @@ import subprocess
 import sys
 import traceback
 
-APP_VERSION = "1.0.2"
 _REQUIRED_MODULES = ("PyQt6", "discord", "taglib", "aiohttp")
 
 
@@ -116,10 +115,8 @@ def _bootstrap() -> None:
             return
 
     try:
-        import lmb
         from lmb.gui import main
 
-        lmb.APP_VERSION = APP_VERSION
         main()
     except Exception:
         _report_startup_error(traceback.format_exc())

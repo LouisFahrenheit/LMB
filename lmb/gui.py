@@ -1129,6 +1129,7 @@ class MainWindow(QMainWindow):
         self.autoplay_check.setText(self.tr.t("enable_autoplay"))
         self.autoplay_mode_label.setText(self.tr.t("autoplay_mode"))
         self.language_label.setText(self.tr.t("language"))
+        self.settings_version_label.setText(f"{self.tr.t('version')} {APP_VERSION}")
         self.autostart_check.setText(self.tr.t("autostart"))
         self.show_album_art_check.setText(self.tr.t("show_album_art"))
         self.wallpaper_enable_check.setText(self.tr.t("enable_wallpaper"))
@@ -1977,6 +1978,13 @@ class MainWindow(QMainWindow):
         self.autostart_check.setStyleSheet(_cb_set)
         if_row.addWidget(self.autostart_check)
         if_row.addStretch()
+        self.settings_version_label = QLabel(f"{self.tr.t('version')} {APP_VERSION}")
+        self.settings_version_label.setStyleSheet(
+            "color: #90CAF9; font-size: 11.5px; font-weight: 600; "
+            "background-color: rgba(33, 150, 243, 0.12); border: 1px solid rgba(33, 150, 243, 0.3); "
+            "border-radius: 5px; padding: 3px 8px;"
+        )
+        if_row.addWidget(self.settings_version_label)
         lay_ui.addLayout(if_row)
 
         ui_chk_row = QHBoxLayout()

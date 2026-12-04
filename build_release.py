@@ -3,7 +3,7 @@
 Сборка релиза: PyInstaller (LocalMusicBot.spec) → dist/LMB.exe → архив
 dist/Local_Music_Bot_<APP_VERSION>.zip с содержимым Local_Music_Bot_<версия>/LMB.exe.
 
-Версия берётся из Local_Music_Bot.pyw (строка APP_VERSION = "...").
+Версия берётся из lmb/__init__.py (строка APP_VERSION = "...").
 
 GitHub Actions дублирует эту логику в .github/workflows/release.yml (скрипт в репозиторий не обязателен для CI).
 
@@ -21,15 +21,15 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-PYW = ROOT / "Local_Music_Bot.pyw"
+VERSION_FILE = ROOT / "lmb" / "__init__.py"
 SPEC = ROOT / "LocalMusicBot.spec"
 
 
 def read_app_version() -> str:
-    text = PYW.read_text(encoding="utf-8")
+    text = VERSION_FILE.read_text(encoding="utf-8")
     m = re.search(r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']', text, re.MULTILINE)
     if not m:
-        raise RuntimeError(f"Не найден APP_VERSION в {PYW.name}")
+        raise RuntimeError(f"Не найден APP_VERSION в {VERSION_FILE}")
     v = m.group(1).strip()
     if not v:
         raise RuntimeError("APP_VERSION пустой")
