@@ -46,6 +46,7 @@ class BotConfig:
         self.follow_mode = 0  # 0: None, 1: Last User, 2: Specific User
         self.follow_user_id = ""
         self.normalize_audio = False
+        self.restore_session = False
 
     def to_dict(self) -> dict:
         return {
@@ -81,6 +82,7 @@ class BotConfig:
             "follow_mode": int(self.follow_mode) if self.follow_mode in (0, 1, 2) else 0,
             "follow_user_id": self.follow_user_id,
             "normalize_audio": bool(self.normalize_audio),
+            "restore_session": bool(self.restore_session),
         }
 
     def save_to_file(self, filename: str = CONFIG_FILE) -> bool:
@@ -154,6 +156,7 @@ class BotConfig:
             self.follow_mode = fm if fm in (0, 1, 2) else 0
             self.follow_user_id = str(data.get("follow_user_id", ""))
             self.normalize_audio = bool(data.get("normalize_audio", False))
+            self.restore_session = bool(data.get("restore_session", False))
             if source != target:
                 self.save_to_file(filename)
             return True

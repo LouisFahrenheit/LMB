@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 from lmb.library import get_album_art_bytes, search_tracks
+from lmb.player import get_latest_spectrum
 
 _WEB_HTML = r"""<!DOCTYPE html>
 <html lang="ru">
@@ -76,8 +77,13 @@ _WEB_HTML = r"""<!DOCTYPE html>
   .cover-box svg{width:40px;height:40px;stroke:#5c8ec4;fill:none;stroke-width:1.6}
   .np-info{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:space-between;gap:6px}
   .np-banner{font-size:13.5px;font-weight:700;color:var(--acc-bright);background:rgba(33,150,243,.11);border-left:3px solid var(--acc);border-radius:5px;padding:6px 10px;min-height:44px;display:flex;align-items:center;word-break:break-word;line-height:1.3}
-  .prog-bg{background:#424242;border-radius:3px;height:6px;overflow:hidden}
-  .prog-fill{height:6px;border-radius:3px;background:linear-gradient(90deg,var(--acc),var(--acc-bright));width:0%;transition:width .35s linear}
+  .prog-wrap{padding:5px 0;cursor:default;user-select:none}
+  .prog-wrap.seekable{cursor:pointer}
+  .prog-bg{background:#424242;border-radius:3px;height:6px;position:relative}
+  .prog-fill{height:100%;border-radius:3px;background:linear-gradient(90deg,var(--acc),var(--acc-bright));width:0%;position:relative}
+  .prog-wrap.seekable:hover .prog-bg,.prog-wrap.dragging .prog-bg{height:7px}
+  .prog-thumb{position:absolute;right:-5px;top:50%;transform:translateY(-50%);width:11px;height:11px;border-radius:50%;background:#fff;box-shadow:0 0 0 3px rgba(33,150,243,.45);opacity:0;transition:opacity .12s;pointer-events:none}
+  .prog-wrap.seekable:hover .prog-thumb,.prog-wrap.dragging .prog-thumb{opacity:1}
   .times{display:flex;justify-content:space-between;font-size:11.5px;color:var(--txt-dim)}
   .times b{font-family:Consolas,monospace;font-weight:700;color:#b8b8b8}
   .times b.el{color:var(--acc-bright)}
@@ -90,14 +96,20 @@ _WEB_HTML = r"""<!DOCTYPE html>
   .sep{height:1px;background:#3f3f3f;margin:1px 0}
 
   /* Integrated Icon Transport & Volume */
-  .transport{display:flex;align-items:center;gap:6px;padding-top:1px}
-  .ibtn{height:36px;min-width:38px;padding:0 10px;border-radius:9px;border:1px solid rgba(255,255,255,.08);background:var(--ctrl);color:#f2f2f2;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;font-size:12.5px;font-weight:600;transition:all .14s;flex-shrink:0}
-  .ibtn svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-  .ibtn:hover:not(:disabled){background:var(--ctrl-hover);border-color:rgba(255,255,255,.18)}
-  .ibtn:active:not(:disabled){transform:translateY(1px)}
+  .transport{display:flex;align-items:center;gap:5px;padding-top:1px}
+  .ibtn{height:34px;min-width:34px;padding:0 8px;border-radius:9px;border:1px solid rgba(255,255,255,.08);background:var(--ctrl);color:#f2f2f2;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;font-size:12.5px;font-weight:600;transition:all .14s;flex-shrink:0}
+  .ibtn svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+  .ibtn:hover:not(:disabled){background:var(--ctrl-hover);border-color:rgba(100,181,246,.45)}
+  .ibtn:active:not(:disabled){transform:scale(.95) translateY(1px);border-color:var(--acc-bright)}
+  .ibtn.flash{box-shadow:0 0 0 2px rgba(100,181,246,.55)}
+  @keyframes lmb-spin{to{transform:rotate(360deg)}}
+  .ibtn.spinning svg{animation:lmb-spin .6s linear infinite;stroke:var(--acc-bright)}
+  .ibtn-icon{width:32px;height:32px;min-width:32px;padding:0;border-radius:6px}
   .ibtn:disabled{opacity:.42;cursor:default}
-  .ibtn-play{width:44px;background:var(--acc-dark)}
+  .ibtn-play{width:40px;background:var(--acc-dark)}
   .ibtn-play:hover:not(:disabled){background:var(--acc-dark-hover)}
+  .ibtn-active{background:var(--acc-dark);border-color:rgba(100,181,246,.5)}
+  .ibtn-active:hover:not(:disabled){background:var(--acc-dark-hover)}
   .ibtn-skip:hover:not(:disabled){background:var(--acc-dark)}
   .ibtn-red{background:var(--red)}
   .ibtn-red:hover:not(:disabled){background:var(--red-hover)}
@@ -163,6 +175,7 @@ _WEB_HTML = r"""<!DOCTYPE html>
   .act-mini{width:26px;height:24px;border-radius:5px;border:1px solid #525252;background:#343434;color:#dcdcdc;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:all .12s}
   .act-mini svg{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
   .act-mini:hover{background:var(--acc-dark);border-color:var(--acc);color:#fff}
+  .act-mini:active{transform:scale(.92)}
   .act-mini.del:hover{background:var(--red);border-color:#ff6b6b;color:#fff}
 
   .pane-foot{font-size:12px;color:var(--txt-dim);padding:1px 4px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
@@ -204,8 +217,8 @@ _WEB_HTML = r"""<!DOCTYPE html>
           <div class="np-info">
             <div class="np-banner" id="np">—</div>
             <div>
-              <div class="prog-bg"><div class="prog-fill" id="pf"></div></div>
-              <div class="times" style="margin-top:5px">
+              <div class="prog-wrap" id="progWrap"><div class="prog-bg" id="progBg"><div class="prog-fill" id="pf"><span class="prog-thumb"></span></div></div></div>
+              <div class="times" style="margin-top:3px">
                 <span><span id="lblElapsed">Прошло</span> <b class="el" id="ct">0:00</b></span>
                 <span><span id="lblTotal">Всего</span> <b id="tt">0:00</b></span>
               </div>
@@ -218,8 +231,10 @@ _WEB_HTML = r"""<!DOCTYPE html>
 
         <div class="transport">
           <button type="button" class="ibtn ibtn-red" id="btnStop" onclick="action('stop')"></button>
+          <button type="button" class="ibtn ibtn-skip" id="btnPrev" onclick="action('prev')"></button>
           <button type="button" class="ibtn ibtn-play" id="btnPause" onclick="action('pause')"></button>
           <button type="button" class="ibtn ibtn-skip" id="btnSkip" onclick="action('skip')"></button>
+          <button type="button" class="ibtn" id="btnLoop" onclick="action('loop')"></button>
           <div class="vsep"></div>
           <button type="button" class="mute-btn" id="btnMute" onclick="toggleMute()"></button>
           <input type="range" class="vol-slider" min="0" max="100" id="vol" oninput="onVolInput(this.value)">
@@ -249,7 +264,7 @@ _WEB_HTML = r"""<!DOCTYPE html>
               <input type="text" id="sq" oninput="searchTracks()">
               <button type="button" class="search-clear" id="btnClearSearch" onclick="clearSearch()"></button>
             </div>
-            <button type="button" class="ibtn btn-sm" id="btnRefreshTracks" onclick="loadTracks(true)"></button>
+            <button type="button" class="ibtn ibtn-icon" id="btnRefreshTracks" onclick="loadTracks(true)"></button>
           </div>
           <div class="list-box" id="tlist"></div>
           <div class="pane-foot">
@@ -284,7 +299,10 @@ const SVG={
   queue:'<svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="16" y2="18"/><polygon points="3 5 6 7 3 9 3 5" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/></svg>',
   play:'<svg viewBox="0 0 24 24"><polygon points="7 4 20 12 7 20 7 4" fill="currentColor" stroke="currentColor"/></svg>',
   pause:'<svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="currentColor"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="currentColor"/></svg>',
+  prev:'<svg viewBox="0 0 24 24"><polygon points="19 4 9 12 19 20 19 4" fill="currentColor" stroke="currentColor"/><line x1="5" y1="5" x2="5" y2="19" stroke-width="2.4"/></svg>',
   skip:'<svg viewBox="0 0 24 24"><polygon points="5 4 15 12 5 20 5 4" fill="currentColor" stroke="currentColor"/><line x1="19" y1="5" x2="19" y2="19" stroke-width="2.4"/></svg>',
+  repeat:'<svg viewBox="0 0 24 24"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>',
+  repeat1:'<svg viewBox="0 0 24 24"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/><path d="M11 9.5h1.5v5.5" stroke-width="2.2"/></svg>',
   stop:'<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="currentColor"/></svg>',
   vol2:'<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>',
   vol1:'<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>',
@@ -317,9 +335,13 @@ const WEB_STR={
     refresh:'Обновить',
     clear:'Очистить',
     tipStop:'Выйти из голосового канала',
+    tipPrev:'Предыдущий трек',
     tipPause:'Пауза',
     tipResume:'Продолжить',
     tipSkip:'Пропустить трек',
+    tipLoopOff:'Повтор: выкл',
+    tipLoopTrack:'Повтор: один трек',
+    tipLoopQueue:'Повтор: очередь',
     tipMute:'Звук вкл/выкл',
     tipPlayNow:'Играть сейчас',
     tipPlayNext:'Сделать следующим',
@@ -356,9 +378,13 @@ const WEB_STR={
     refresh:'Refresh',
     clear:'Clear',
     tipStop:'Leave voice channel',
+    tipPrev:'Previous track',
     tipPause:'Pause',
     tipResume:'Resume',
     tipSkip:'Skip track',
+    tipLoopOff:'Loop: off',
+    tipLoopTrack:'Loop: single track',
+    tipLoopQueue:'Loop: queue',
     tipMute:'Mute / Unmute',
     tipPlayNow:'Play now',
     tipPlayNext:'Play next',
@@ -383,6 +409,9 @@ const LS_KEY='lmb_web_lang';
 let webLang='ru';
 let activeTab='music';
 let bars=Array(N_BARS).fill(0);
+let liveBands=null;
+let lastWsTime=0;
+let seekDragging=false;
 let playing=false;
 let isPaused=false;
 let isSleeping=false;
@@ -402,7 +431,9 @@ g('brandLogo').innerHTML=SVG.disc+'<span>Local Music Bot</span>';
 g('searchIcoWrap').innerHTML=SVG.search;
 g('btnClearSearch').innerHTML=SVG.x;
 g('btnStop').innerHTML=SVG.stop;
+g('btnPrev').innerHTML=SVG.prev;
 g('btnSkip').innerHTML=SVG.skip;
+g('btnLoop').innerHTML=SVG.repeat;
 
 const spec=g('spectrum');
 for(let i=0;i<N_BARS;i++){
@@ -442,9 +473,11 @@ function applyWebLang(){
   g('lblTotal').textContent=t.total;
   g('lblEvents').textContent=t.events;
   g('sq').placeholder=t.searchPh;
-  g('btnRefreshTracks').innerHTML=SVG.refresh+'<span>'+t.refresh+'</span>';
+  g('btnRefreshTracks').innerHTML=SVG.refresh;
+  g('btnRefreshTracks').title=t.refresh;
   g('btnClearQueue').innerHTML=SVG.trash+'<span>'+t.clear+'</span>';
   g('btnStop').title=t.tipStop;
+  g('btnPrev').title=t.tipPrev;
   g('btnSkip').title=t.tipSkip;
   g('btnMute').title=t.tipMute;
   g('musicHint').textContent=t.musicHint;
@@ -477,21 +510,87 @@ function fmt(s){
 }
 
 function updateProgressDOM(){
+  if(seekDragging) return;
   g('ct').textContent=fmt(posSeconds);
   g('tt').textContent=fmt(totalSeconds);
   const pct=totalSeconds>0?Math.min(100,(posSeconds/totalSeconds*100)):0;
   g('pf').style.width=pct+'%';
 }
 
+(function initSeekBar(){
+  const wrap=g('progWrap');
+  const bg=g('progBg');
+  const ratioFromEv=(ev)=>{
+    const r=bg.getBoundingClientRect();
+    const x=(ev.touches&&ev.touches[0]?ev.touches[0].clientX:ev.clientX)-r.left;
+    return Math.max(0,Math.min(1,x/Math.max(1,r.width)));
+  };
+  const preview=(ratio)=>{
+    g('pf').style.width=(ratio*100)+'%';
+    g('ct').textContent=fmt(Math.round(ratio*totalSeconds));
+  };
+  let lastRatio=0;
+  wrap.addEventListener('pointerdown',(ev)=>{
+    if(totalSeconds<=0||!lastTrackName) return;
+    seekDragging=true;
+    wrap.classList.add('dragging');
+    try{wrap.setPointerCapture(ev.pointerId);}catch(e){}
+    lastRatio=ratioFromEv(ev);
+    preview(lastRatio);
+  });
+  wrap.addEventListener('pointermove',(ev)=>{
+    if(!seekDragging) return;
+    lastRatio=ratioFromEv(ev);
+    preview(lastRatio);
+  });
+  const finishSeek=(ev)=>{
+    if(!seekDragging) return;
+    seekDragging=false;
+    wrap.classList.remove('dragging');
+    if(totalSeconds>0&&lastTrackName){
+      const sec=Math.max(0,Math.min(totalSeconds-1,Math.round(lastRatio*totalSeconds)));
+      posSeconds=sec;
+      updateProgressDOM();
+      action('seek',{seconds:sec});
+    }
+  };
+  wrap.addEventListener('pointerup',finishSeek);
+  wrap.addEventListener('pointercancel',()=>{seekDragging=false;wrap.classList.remove('dragging');updateProgressDOM();});
+})();
+
+function connectSpectrumWS(){
+  try{
+    const proto=location.protocol==='https:'?'wss://':'ws://';
+    const ws=new WebSocket(proto+location.host+'/ws/spectrum');
+    ws.onmessage=(ev)=>{
+      try{
+        const arr=JSON.parse(ev.data);
+        if(Array.isArray(arr)&&arr.length===N_BARS){
+          liveBands=arr;
+          lastWsTime=Date.now();
+        }else{
+          liveBands=null;
+        }
+      }catch(e){}
+    };
+    ws.onclose=()=>{liveBands=null;setTimeout(connectSpectrumWS,2000);};
+    ws.onerror=()=>{try{ws.close();}catch(e){}};
+  }catch(e){
+    setTimeout(connectSpectrumWS,3000);
+  }
+}
+connectSpectrumWS();
+
 function tickSpectrum(){
+  const hasLive=playing&&liveBands&&(Date.now()-lastWsTime<400);
   const allIdle=!playing&&bars.every(b=>b<0.02);
-  if(!playing){
+  if(!hasLive){
     bars=bars.map(b=>b*0.72);
   }else{
-    const t=Date.now()/1000;
     bars=bars.map((b,i)=>{
-      const target=Math.max(0.06,((Math.sin(t*3.7+i*.7)+Math.sin(t*2.1+i*1.3)+Math.sin(t*5+i*.4))/3+1)/2*.85+Math.random()*.15);
-      return b+(target-b)*.35;
+      const target=Math.min(1,Math.max(0.06,(liveBands[i]||0)*1.15));
+      const alpha=target>b?0.72:0.26;
+      return b+(target-b)*alpha;
     });
   }
   bars.forEach((b,i)=>{
@@ -666,8 +765,18 @@ function applyStatusToDOM(d){
   bp.title=isPaused?t.tipResume:t.tipPause;
   bp.onclick=()=>action(isPaused?'resume':'pause');
 
+  g('btnPrev').disabled=!d.running;
   g('btnSkip').disabled=!hasActiveTrack;
   g('btnStop').disabled=!d.running;
+
+  const lmode=d.loop_mode||'off';
+  const bl=g('btnLoop');
+  bl.disabled=!d.running;
+  bl.innerHTML=lmode==='track'?SVG.repeat1:SVG.repeat;
+  bl.classList.toggle('ibtn-active',lmode!=='off');
+  bl.title=lmode==='track'?t.tipLoopTrack:(lmode==='queue'?t.tipLoopQueue:t.tipLoopOff);
+
+  g('progWrap').classList.toggle('seekable',Boolean(hasActiveTrack&&(d.duration||0)>0));
 
   const coverToken=d.cover_token||'';
   g('coverFallback').innerHTML=isSleeping?SVG.moon:SVG.disc;
@@ -744,11 +853,18 @@ function toggleMute(){
 }
 
 async function loadTracks(forceRender){
+  const btn=g('btnRefreshTracks');
+  if(forceRender&&btn){btn.classList.add('spinning');}
+  const t0=Date.now();
   try{
     const r=await fetch('/api/tracks');
     trackData=await r.json();
     renderTracks(currentFilteredTracks());
   }catch(e){}
+  if(forceRender&&btn){
+    const wait=Math.max(0,550-(Date.now()-t0));
+    setTimeout(()=>btn.classList.remove('spinning'),wait);
+  }
 }
 
 function clearSearch(){
@@ -852,6 +968,7 @@ class BotWebServer:
     def __init__(self, bot_thread):
         self.bot_thread = bot_thread
         self._runner = None
+        self._ws_clients: set = set()
         self._cached_cover_path: str = ""
         self._cached_cover_art = None
 
@@ -899,6 +1016,7 @@ class BotWebServer:
                 "volume": int(round(bt.config.volume * 100)),
                 "autoplay": bt.config.autoplay_enabled,
                 "autoplay_mode": bt.config.autoplay_mode,
+                "loop_mode": state.loop_mode if state else "off",
                 "queue_user": snap["user_total"],
                 "queue_auto": snap["auto_total"],
                 "queue_snapshot": snap,
@@ -955,6 +1073,16 @@ class BotWebServer:
                 bt.on_resume()
             elif act == "skip":
                 bt.on_skip()
+            elif act == "prev":
+                bt.on_prev()
+            elif act == "loop":
+                bt.on_cycle_loop()
+            elif act == "seek":
+                try:
+                    sec = max(0, int(body.get("seconds", 0)))
+                except (TypeError, ValueError):
+                    sec = 0
+                bt.on_seek(sec)
             elif act == "clear_queue":
                 bt.on_clear_queue()
             elif act == "stop":
@@ -1015,6 +1143,46 @@ class BotWebServer:
                 content_type="application/json",
             )
 
+        async def _ws_spectrum(request):
+            ws = aio_web.WebSocketResponse(heartbeat=20.0)
+            await ws.prepare(request)
+            self._ws_clients.add(ws)
+            closed_ev = asyncio.Event()
+
+            async def _reader():
+                try:
+                    async for _ in ws:
+                        pass
+                except Exception:
+                    pass
+                finally:
+                    closed_ev.set()
+
+            reader_task = asyncio.create_task(_reader())
+            sent_empty = False
+            try:
+                while not ws.closed and not closed_ev.is_set() and bt.is_running:
+                    bands = get_latest_spectrum()
+                    if bands:
+                        sent_empty = False
+                        await ws.send_str(json.dumps([round(b, 3) for b in bands], separators=(",", ":")))
+                        timeout = 0.05
+                    else:
+                        if not sent_empty:
+                            sent_empty = True
+                            await ws.send_str("[]")
+                        timeout = 0.12
+                    try:
+                        await asyncio.wait_for(closed_ev.wait(), timeout=timeout)
+                    except asyncio.TimeoutError:
+                        pass
+            except Exception:
+                pass
+            finally:
+                reader_task.cancel()
+                self._ws_clients.discard(ws)
+            return ws
+
         async def _index(_request):
             return aio_web.Response(text=_WEB_HTML, content_type="text/html")
 
@@ -1024,6 +1192,7 @@ class BotWebServer:
         app.router.add_get("/api/cover", _api_cover)
         app.router.add_post("/api/action", _api_action)
         app.router.add_get("/api/tracks", _api_tracks)
+        app.router.add_get("/ws/spectrum", _ws_spectrum)
 
         runner = aio_web.AppRunner(app)
         await runner.setup()
@@ -1037,6 +1206,12 @@ class BotWebServer:
             bt.log(bt.tr.t("log_web_failed").format(err), is_error=True)
 
     async def stop(self) -> None:
+        for ws in list(self._ws_clients):
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        self._ws_clients.clear()
         if self._runner is not None:
             try:
                 await self._runner.cleanup()

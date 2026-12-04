@@ -63,6 +63,7 @@ from lmb.config import BotConfig
 from lmb.i18n import Translator
 from lmb.icons import icon_size, vector_icon, vector_pixmap
 from lmb.library import get_album_art, scan_music_folder_files
+from lmb.player import clear_latest_spectrum, get_latest_spectrum
 from lmb.paths import (
     apply_taskbar_icon,
     ensure_app_file_logging,
@@ -305,7 +306,7 @@ class VolumeSlider(QSlider):
     def __init__(self, parent=None):
         super().__init__(Qt.Orientation.Horizontal, parent)
         self.setFixedHeight(26)
-        self.setMinimumWidth(90)
+        self.setMinimumWidth(72)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMouseTracking(True)
         self._hovered = False
@@ -411,8 +412,127 @@ class VolumeSlider(QSlider):
         p.end()
 
 
+class SeekProgressBar(QWidget):
+    """Интерактивная полоса прогресса с перемоткой кликом и перетаскиванием."""
+
+    seek_requested = pyqtSignal(float)
+    seek_preview = pyqtSignal(float)
+
+    PAD_X = 6.0
+    TRACK_H = 5.0
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(16)
+        self.setMouseTracking(True)
+        self._ratio = 0.0
+        self._seekable = False
+        self._hovered = False
+        self._dragging = False
+
+    @property
+    def is_dragging(self) -> bool:
+        return self._dragging
+
+    def set_seekable(self, seekable: bool) -> None:
+        self._seekable = bool(seekable)
+        self.setCursor(
+            Qt.CursorShape.PointingHandCursor if self._seekable else Qt.CursorShape.ArrowCursor
+        )
+        if not self._seekable:
+            self._dragging = False
+        self.update()
+
+    def set_ratio(self, ratio: float) -> None:
+        if self._dragging:
+            return
+        self._ratio = max(0.0, min(1.0, float(ratio)))
+        self.update()
+
+    def setValue(self, pct: int) -> None:
+        self.set_ratio(max(0.0, min(1.0, float(pct) / 100.0)))
+
+    def _x_to_ratio(self, x: float) -> float:
+        span = max(1.0, self.width() - 2.0 * self.PAD_X)
+        return max(0.0, min(1.0, (x - self.PAD_X) / span))
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._seekable:
+            self._dragging = True
+            self._ratio = self._x_to_ratio(event.position().x())
+            self.seek_preview.emit(self._ratio)
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
+            self._ratio = self._x_to_ratio(event.position().x())
+            self.seek_preview.emit(self._ratio)
+            self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            self._ratio = self._x_to_ratio(event.position().x())
+            self.update()
+            self.seek_requested.emit(self._ratio)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        w = float(self.width())
+        h = float(self.height())
+        cy = h / 2.0
+        left = self.PAD_X
+        right = max(left + 1.0, w - self.PAD_X)
+        span = right - left
+        tx = left + self._ratio * span
+
+        track_h = self.TRACK_H + (1.0 if (self._hovered or self._dragging) and self._seekable else 0.0)
+        track_rect = QRectF(left, cy - track_h / 2.0, span, track_h)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor("#424242")))
+        p.drawRoundedRect(track_rect, track_h / 2.0, track_h / 2.0)
+
+        fill_w = tx - left
+        if fill_w > 0.5:
+            fill_rect = QRectF(left, cy - track_h / 2.0, fill_w, track_h)
+            grad = QLinearGradient(left, cy, right, cy)
+            grad.setColorAt(0.0, QColor("#2196F3"))
+            grad.setColorAt(1.0, QColor("#42A5F5"))
+            p.setBrush(QBrush(grad))
+            p.drawRoundedRect(fill_rect, track_h / 2.0, track_h / 2.0)
+
+        if self._seekable and (self._hovered or self._dragging):
+            p.setBrush(QBrush(QColor(33, 150, 243, 55)))
+            p.drawEllipse(QPointF(tx, cy), 7.5, 7.5)
+            p.setBrush(QBrush(QColor("#ffffff")))
+            p.drawEllipse(QPointF(tx, cy), 4.6, 4.6)
+
+        p.end()
+
+
 class SpectrumWidget(QWidget):
-    """Анимированный псевдо-спектроанализатор в цветах UI (#2196F3 / #0961aa)."""
+    """Аудио-спектроанализатор в реальном времени по PCM-фреймам играющего трека."""
 
     BAR_COUNT = 26
     BAR_GAP = 3
@@ -423,10 +543,9 @@ class SpectrumWidget(QWidget):
         super().__init__(parent)
         self.setFixedHeight(32)
         self._bars = [0.0] * self.BAR_COUNT
-        self._targets = [0.0] * self.BAR_COUNT
         self._active = False
         self._timer = QTimer(self)
-        self._timer.setInterval(50)
+        self._timer.setInterval(40)
         self._timer.timeout.connect(self._tick)
 
     def set_active(self, active: bool) -> None:
@@ -435,19 +554,20 @@ class SpectrumWidget(QWidget):
             self._timer.start()
         else:
             self._timer.stop()
+            clear_latest_spectrum()
             self._bars = [0.0] * self.BAR_COUNT
             self.update()
 
     def _tick(self) -> None:
-        t = time.time()
-        for i in range(self.BAR_COUNT):
-            wave = (
-                math.sin(t * 3.7 + i * 0.7)
-                + math.sin(t * 2.1 + i * 1.3)
-                + math.sin(t * 5.0 + i * 0.4)
-            ) / 3.0
-            self._targets[i] = max(0.06, (wave + 1) / 2 * 0.85 + random.uniform(0, 0.15))
-            self._bars[i] += (self._targets[i] - self._bars[i]) * 0.35
+        bands = get_latest_spectrum()
+        if bands and len(bands) == self.BAR_COUNT:
+            for i in range(self.BAR_COUNT):
+                target = min(1.0, max(0.06, bands[i] * 1.15))
+                alpha = 0.72 if target > self._bars[i] else 0.26
+                self._bars[i] += (target - self._bars[i]) * alpha
+        else:
+            for i in range(self.BAR_COUNT):
+                self._bars[i] *= 0.72
         self.update()
 
     def paintEvent(self, _event) -> None:
@@ -492,11 +612,60 @@ class ModernButton(QPushButton):
         self.hover_color = hover_color
         self._padding = padding
         self._radius = radius
+        self._pressed_in = False
+        self._flash_alpha = 0.0
+        self._flash_color = QColor("#64B5F6")
+        self._flash_timer = QTimer(self)
+        self._flash_timer.setInterval(20)
+        self._flash_timer.timeout.connect(self._tick_flash)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(height)
+        self.clicked.connect(lambda _=False: self.trigger_flash())
         if icon_name:
             self.set_vector_icon(icon_name, icon_px)
         self.update_style()
+
+    def trigger_flash(self, color: Optional[str] = None) -> None:
+        if color:
+            self._flash_color = QColor(color)
+        else:
+            self._flash_color = QColor("#64B5F6")
+        self._flash_alpha = 1.0
+        if not self._flash_timer.isActive():
+            self._flash_timer.start()
+        self.update()
+
+    def _tick_flash(self) -> None:
+        self._flash_alpha = max(0.0, self._flash_alpha - 0.09)
+        if self._flash_alpha <= 0.0:
+            self._flash_timer.stop()
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            self._pressed_in = True
+            self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._pressed_in:
+            self._pressed_in = False
+            self.update()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._flash_alpha > 0.01:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            fill_col = QColor(255, 255, 255, int(36 * self._flash_alpha))
+            ring_col = QColor(self._flash_color)
+            ring_col.setAlpha(int(190 * self._flash_alpha))
+            p.setPen(QPen(ring_col, 1.4))
+            p.setBrush(QBrush(fill_col))
+            rect = QRectF(0.75, 0.75, self.width() - 1.5, self.height() - 1.5)
+            p.drawRoundedRect(rect, float(self._radius), float(self._radius))
+            p.end()
 
     def set_vector_icon(self, icon_name: str, px: int = 14, color: str = "#f2f2f2") -> None:
         self.setIcon(vector_icon(icon_name, size=px, color=color))
@@ -516,10 +685,11 @@ class ModernButton(QPushButton):
             }}
             QPushButton:hover {{
                 background-color: {self.hover_color};
-                border: 1px solid rgba(255, 255, 255, 0.18);
+                border: 1px solid rgba(100, 181, 246, 0.45);
             }}
             QPushButton:pressed {{
                 background-color: {self.darken_color(self.default_color)};
+                border: 1px solid rgba(100, 181, 246, 0.7);
             }}
             QPushButton:disabled {{
                 background-color: #2c2c2c;
@@ -536,6 +706,83 @@ class ModernButton(QPushButton):
             b = max(0, int(color[5:7], 16) - 20)
             return f"#{r:02x}{g:02x}{b:02x}"
         return color
+
+
+class SpinningRefreshButton(ModernButton):
+    """Кнопка обновления только с векторной иконкой и плавным вращением по нажатию."""
+
+    def __init__(
+        self,
+        size: int = 32,
+        icon_px: int = 16,
+        color: str = "#3c3c3c",
+        hover_color: str = "#4c4c4c",
+        radius: int = 6,
+        parent=None,
+    ):
+        super().__init__(
+            "",
+            parent=parent,
+            color=color,
+            hover_color=hover_color,
+            height=size,
+            padding="0px",
+            radius=radius,
+        )
+        self._icon_px = icon_px
+        self._angle = 0.0
+        self._spinning = False
+        self._stop_requested = False
+        self._spin_until = 0.0
+        self._spin_timer = QTimer(self)
+        self._spin_timer.setInterval(16)
+        self._spin_timer.timeout.connect(self._tick_spin)
+        self.setFixedSize(size, size)
+
+    def start_spin(self, min_ms: int = 550) -> None:
+        self._spinning = True
+        self._stop_requested = False
+        self._spin_until = time.monotonic() + max(0, min_ms) / 1000.0
+        if not self._spin_timer.isActive():
+            self._spin_timer.start()
+        self.update()
+
+    def stop_spin(self) -> None:
+        if self._spinning:
+            self._stop_requested = True
+
+    def spin_once(self, ms: int = 550) -> None:
+        self.start_spin(min_ms=ms)
+        self.stop_spin()
+
+    def _tick_spin(self) -> None:
+        self._angle = (self._angle + 14.0) % 360.0
+        if self._stop_requested and time.monotonic() >= self._spin_until and self._angle < 16.0:
+            self._angle = 0.0
+            self._spinning = False
+            self._stop_requested = False
+            self._spin_timer.stop()
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self.isEnabled() and not self._spinning:
+            col = "#666666"
+        elif self._spinning:
+            col = "#64B5F6"
+        elif self.underMouse():
+            col = "#ffffff"
+        else:
+            col = "#ececec"
+        pm = vector_pixmap("refresh", size=self._icon_px, color=col)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        cy = self.height() / 2.0 + (1.0 if self._pressed_in else 0.0)
+        p.translate(self.width() / 2.0, cy)
+        p.rotate(self._angle)
+        p.drawPixmap(QPointF(-self._icon_px / 2.0, -self._icon_px / 2.0), pm)
+        p.end()
 
 
 class IconTransportButton(ModernButton):
@@ -705,6 +952,7 @@ class MainWindow(QMainWindow):
         self.settings_loaded = False
         self.is_playing = False
         self.is_paused = False
+        self.loop_mode = "off"
         self._np_state = "idle"
         self._pre_mute_volume = 50
         self.current_track_path = None
@@ -835,7 +1083,9 @@ class MainWindow(QMainWindow):
         self.bot_control_btn.update_style()
         self.playback_control_btn.setToolTip(self.tr.t("resume") if self.is_paused else self.tr.t("pause"))
         self.playback_control_btn.set_vector_icon("play" if self.is_paused else "pause", 18)
+        self.prev_btn.setToolTip(self.tr.t("prev"))
         self.skip_btn.setToolTip(self.tr.t("skip"))
+        self._sync_loop_button()
         self.mute_btn.setToolTip(self.tr.t("volume"))
         self.now_playing_group.setTitle(self.tr.t("now_playing_group"))
         self.logs_group.setTitle(self.tr.t("events"))
@@ -858,7 +1108,7 @@ class MainWindow(QMainWindow):
 
         self.search_label.setText(self.tr.t("search"))
         self.search_input.setPlaceholderText(self.tr.t("search_placeholder"))
-        self.refresh_btn.setText(self.tr.t("refresh"))
+        self.refresh_btn.setToolTip(self.tr.t("refresh"))
         self.queue_next_btn.setText(self.tr.t("queue_btn_next"))
         self.queue_remove_btn.setText(self.tr.t("queue_btn_remove"))
         self.queue_clear_btn.setText(self.tr.t("queue_btn_clear"))
@@ -891,6 +1141,8 @@ class MainWindow(QMainWindow):
         self.exclude_repeats_check.setToolTip(self.tr.t("exclude_repeats_desc"))
         self.normalize_audio_check.setText(self.tr.t("normalize_audio"))
         self.normalize_audio_check.setToolTip(self.tr.t("normalize_audio_tip"))
+        self.restore_session_check.setText(self.tr.t("restore_session"))
+        self.restore_session_check.setToolTip(self.tr.t("restore_session_tip"))
 
         self.enable_role_protection.setText(self.tr.t("enable_role_protection"))
         self.control_role_label.setText(self.tr.t("control_role"))
@@ -900,7 +1152,7 @@ class MainWindow(QMainWindow):
         self.select_server_label.setText(self.tr.t("select_server"))
         self.select_voice_channel_label.setText(self.tr.t("select_voice_channel"))
         self.select_text_channel_label.setText(self.tr.t("select_text_channel"))
-        self.refresh_channels_btn.setText(self.tr.t("refresh_channels"))
+        self.refresh_channels_btn.setToolTip(self.tr.t("refresh_channels"))
         self.clear_errors_btn.setText(self.tr.t("clear_errors"))
 
         self.reconnect_check.setText(self.tr.t("reconnect_check_lbl"))
@@ -975,7 +1227,10 @@ class MainWindow(QMainWindow):
         rows = [
             ("/play", f"!play · {ex('p', 'pl')}", f"{t('info_random_track')} / {t('info_search_track')}"),
             ("/playnext", f"!playnext · {ex('pn', 'next', 'pnx')}", t("info_add_next")),
+            ("/prev", f"!prev · {ex('back', 'b')}", t("info_prev")),
             ("/skip", f"!skip · {ex('s', 'n')}", t("info_skip")),
+            ("/seek", f"!seek · {ex('sk')}", t("info_seek")),
+            ("/loop", f"!loop · {ex('repeat', 'lp')}", t("info_loop")),
             ("/stop", f"!stop · {ex('st', 'leave', 'dc')}", t("info_stop")),
             ("/pause", f"!pause · {ex('pa', 'pau')}", t("info_pause")),
             ("/resume", f"!resume · {ex('res', 'r', 'continue')}", t("info_resume")),
@@ -1040,20 +1295,20 @@ class MainWindow(QMainWindow):
             <p class='instr-step'><b>4.</b> {self.tr.t('info_perms_step4')}</p>
             <p class='perm-col'><b>{self.tr.t('info_perms_col_general')}</b></p>
             <ul class='perm-list'>
-                <li><b>View Channels</b> — {self.tr.t('info_perm_view_channels')}</li>
+                <li><b>View Channels:</b> {self.tr.t('info_perm_view_channels')}</li>
             </ul>
             <p class='perm-col'><b>{self.tr.t('info_perms_col_text')}</b></p>
             <ul class='perm-list'>
-                <li><b>Send Messages</b> — {self.tr.t('info_perm_send_messages')}</li>
-                <li><b>Embed Links</b> — {self.tr.t('info_perm_embed_links')}</li>
-                <li><b>Read Message History</b> — {self.tr.t('info_perm_read_history')}</li>
-                <li><b>Use Slash Commands</b> — {self.tr.t('info_perm_slash')}</li>
+                <li><b>Send Messages:</b> {self.tr.t('info_perm_send_messages')}</li>
+                <li><b>Embed Links:</b> {self.tr.t('info_perm_embed_links')}</li>
+                <li><b>Read Message History:</b> {self.tr.t('info_perm_read_history')}</li>
+                <li><b>Use Slash Commands:</b> {self.tr.t('info_perm_slash')}</li>
             </ul>
             <p class='perm-col'><b>{self.tr.t('info_perms_col_voice')}</b></p>
             <ul class='perm-list'>
-                <li><b>Connect</b> — {self.tr.t('info_perm_connect')}</li>
-                <li><b>Speak</b> — {self.tr.t('info_perm_speak')}</li>
-                <li><b>Use Voice Activity</b> — {self.tr.t('info_perm_voice_activity')}</li>
+                <li><b>Connect:</b> {self.tr.t('info_perm_connect')}</li>
+                <li><b>Speak:</b> {self.tr.t('info_perm_speak')}</li>
+                <li><b>Use Voice Activity:</b> {self.tr.t('info_perm_voice_activity')}</li>
             </ul>
         </div>
         <h3>{self.tr.t('info_roles_title')}</h3>
@@ -1110,8 +1365,8 @@ class MainWindow(QMainWindow):
         #  ЛЕВАЯ ПАНЕЛЬ (Плеер, статус, кнопки, события)
         # ═════════════════════════════════════════════════════════════
         left_panel = QWidget()
-        left_panel.setMinimumWidth(345)
-        left_panel.setMaximumWidth(425)
+        left_panel.setMinimumWidth(365)
+        left_panel.setMaximumWidth(440)
         left_layout = QVBoxLayout(left_panel)
         left_layout.setContentsMargins(0, 0, 6, 0)
         left_layout.setSpacing(8)
@@ -1163,25 +1418,9 @@ class MainWindow(QMainWindow):
         track_info_layout.addWidget(self.now_playing_label)
         track_info_layout.addStretch(1)
 
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFixedHeight(6)
-        self.progress_bar.setStyleSheet(
-            """
-            QProgressBar {
-                border: none;
-                border-radius: 3px;
-                background-color: #424242;
-            }
-            QProgressBar::chunk {
-                background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 0,
-                                          stop: 0 #2196F3, stop: 1 #42A5F5);
-                border-radius: 3px;
-            }
-            """
-        )
+        self.progress_bar = SeekProgressBar()
+        self.progress_bar.seek_preview.connect(self._on_seek_preview)
+        self.progress_bar.seek_requested.connect(self._on_seek_requested)
         track_info_layout.addWidget(self.progress_bar)
 
         time_display_layout = QHBoxLayout()
@@ -1218,17 +1457,25 @@ class MainWindow(QMainWindow):
 
         transport_bar = QHBoxLayout()
         transport_bar.setContentsMargins(0, 2, 0, 0)
-        transport_bar.setSpacing(6)
+        transport_bar.setSpacing(5)
 
         self.bot_control_btn = IconTransportButton(
-            "power", width=38, height=36, icon_px=17, color="#00802b", hover_color="#00a838"
+            "power", width=35, height=34, icon_px=16, color="#00802b", hover_color="#00a838"
         )
         self.bot_control_btn.setToolTip(self.tr.t("start"))
         self.bot_control_btn.clicked.connect(self.toggle_bot)
         transport_bar.addWidget(self.bot_control_btn)
 
+        self.prev_btn = IconTransportButton(
+            "prev", width=34, height=34, icon_px=16, color="#3c3c3c", hover_color="#0961aa"
+        )
+        self.prev_btn.setToolTip(self.tr.t("prev"))
+        self.prev_btn.setEnabled(False)
+        self.prev_btn.clicked.connect(self.prev_track)
+        transport_bar.addWidget(self.prev_btn)
+
         self.playback_control_btn = IconTransportButton(
-            "pause", width=44, height=36, icon_px=18, color="#0961aa", hover_color="#1e88e5"
+            "pause", width=40, height=34, icon_px=17, color="#0961aa", hover_color="#1e88e5"
         )
         self.playback_control_btn.setToolTip(self.tr.t("pause"))
         self.playback_control_btn.setEnabled(False)
@@ -1236,12 +1483,20 @@ class MainWindow(QMainWindow):
         transport_bar.addWidget(self.playback_control_btn)
 
         self.skip_btn = IconTransportButton(
-            "skip", width=38, height=36, icon_px=17, color="#3c3c3c", hover_color="#0961aa"
+            "skip", width=34, height=34, icon_px=16, color="#3c3c3c", hover_color="#0961aa"
         )
         self.skip_btn.setToolTip(self.tr.t("skip"))
         self.skip_btn.setEnabled(False)
         self.skip_btn.clicked.connect(self.skip_track)
         transport_bar.addWidget(self.skip_btn)
+
+        self.loop_btn = IconTransportButton(
+            "repeat", width=34, height=34, icon_px=16, color="#3c3c3c", hover_color="#0961aa"
+        )
+        self.loop_btn.setEnabled(False)
+        self.loop_btn.clicked.connect(self.cycle_loop_mode)
+        self._sync_loop_button()
+        transport_bar.addWidget(self.loop_btn)
 
         v_sep = QFrame()
         v_sep.setFrameShape(QFrame.Shape.VLine)
@@ -1257,6 +1512,7 @@ class MainWindow(QMainWindow):
             """
             QPushButton { background: transparent; border: none; border-radius: 6px; padding: 0; }
             QPushButton:hover { background-color: #3d3d3d; }
+            QPushButton:pressed { background-color: #4c4c4c; }
             """
         )
         self.mute_btn.clicked.connect(self.toggle_mute)
@@ -1455,10 +1711,10 @@ class MainWindow(QMainWindow):
         self.search_input.textChanged.connect(self.filter_music_list)
         search_layout.addWidget(self.search_input, 1)
 
-        self.refresh_btn = ModernButton(
-            self.tr.t("refresh"), color="#3c3c3c", hover_color="#4c4c4c", height=32, icon_name="refresh"
+        self.refresh_btn = SpinningRefreshButton(
+            size=32, icon_px=16, color="#3c3c3c", hover_color="#4c4c4c", radius=6
         )
-        self.refresh_btn.setMinimumWidth(112)
+        self.refresh_btn.setToolTip(self.tr.t("refresh"))
         self.refresh_btn.clicked.connect(lambda: self.refresh_music_list(force=True))
         search_layout.addWidget(self.refresh_btn)
         music_layout.addLayout(search_layout)
@@ -1884,6 +2140,17 @@ class MainWindow(QMainWindow):
         pb_chk.addStretch(1)
         lay_lib.addLayout(pb_chk)
 
+        pb_chk2 = QHBoxLayout()
+        pb_chk2.setSpacing(14)
+        self.restore_session_check = StyledCheckBox(self.tr.t("restore_session"))
+        self.restore_session_check.setChecked(self.config.restore_session)
+        self.restore_session_check.setToolTip(self.tr.t("restore_session_tip"))
+        self.restore_session_check.stateChanged.connect(self.on_setting_changed)
+        self.restore_session_check.setStyleSheet(_cb_set)
+        pb_chk2.addWidget(self.restore_session_check)
+        pb_chk2.addStretch(1)
+        lay_lib.addLayout(pb_chk2)
+
         mode_row = QHBoxLayout()
         mode_row.setSpacing(8)
         self.autoplay_mode_label = QLabel(self.tr.t("autoplay_mode"))
@@ -1994,10 +2261,12 @@ class MainWindow(QMainWindow):
         self.channel_status_label.setAlignment(_set_la)
         ac_row.addWidget(self.channel_status_label, 1)
 
-        self.refresh_channels_btn = ModernButton(self.tr.t("refresh_channels"), icon_name="refresh")
+        self.refresh_channels_btn = SpinningRefreshButton(
+            size=CONTROL_H, icon_px=15, color="#3c3c3c", hover_color="#4c4c4c", radius=6
+        )
+        self.refresh_channels_btn.setToolTip(self.tr.t("refresh_channels"))
         self.refresh_channels_btn.clicked.connect(self.refresh_channels_list)
         self.refresh_channels_btn.setEnabled(False)
-        self.refresh_channels_btn.setFixedWidth(ACTION_BTN_W + 8)
         ac_row.addWidget(self.refresh_channels_btn)
         lay_disc.addLayout(ac_row)
 
@@ -2493,6 +2762,7 @@ class MainWindow(QMainWindow):
         self.on_setting_changed()
 
     def refresh_channels_list(self) -> None:
+        self.refresh_channels_btn.spin_once()
         if self.bot_thread and self.bot_thread.is_running:
             guilds_data = self.bot_thread.get_guilds_and_channels()
             self.update_guilds_list(guilds_data)
@@ -2567,13 +2837,47 @@ class MainWindow(QMainWindow):
 
     def _render_progress_widgets(self) -> None:
         if self.total_duration > 0:
-            progress = min(100, int((self.current_position / self.total_duration) * 100))
-            self.progress_bar.setValue(progress)
+            ratio = min(1.0, max(0.0, self.current_position / self.total_duration))
+            self.progress_bar.set_ratio(ratio)
             self.total_time_label.setText(self.format_time(self.total_duration))
         else:
-            self.progress_bar.setValue(0)
+            self.progress_bar.set_ratio(0.0)
             self.total_time_label.setText("0:00")
-        self.current_time_label.setText(self.format_time(self.current_position))
+        if not self.progress_bar.is_dragging:
+            self.current_time_label.setText(self.format_time(self.current_position))
+
+    def _on_seek_preview(self, ratio: float) -> None:
+        if self.total_duration > 0:
+            preview_sec = int(round(ratio * self.total_duration))
+            self.current_time_label.setText(self.format_time(preview_sec))
+
+    def _on_seek_requested(self, ratio: float) -> None:
+        if self.total_duration <= 0 or not self.is_playing:
+            return
+        target_sec = max(0, min(self.total_duration - 1, int(round(ratio * self.total_duration))))
+        self.current_position = target_sec
+        self._render_progress_widgets()
+        if self.bot_thread and self.bot_thread.is_running:
+            self.bot_thread.seek_signal.emit(target_sec)
+
+    def _sync_loop_button(self) -> None:
+        if not hasattr(self, "loop_btn"):
+            return
+        mode = self.loop_mode if self.loop_mode in ("off", "track", "queue") else "off"
+        icon_name = "repeat_1" if mode == "track" else "repeat"
+        if mode == "off":
+            self.loop_btn.default_color = "#3c3c3c"
+            self.loop_btn.hover_color = "#0961aa"
+        else:
+            self.loop_btn.default_color = "#0961aa"
+            self.loop_btn.hover_color = "#1e88e5"
+        self.loop_btn.set_vector_icon(icon_name, 16)
+        self.loop_btn.update_style()
+        self.loop_btn.setToolTip(self.tr.t(f"loop_tooltip_{mode}"))
+
+    def on_loop_mode_synced(self, mode: str) -> None:
+        self.loop_mode = mode if mode in ("off", "track", "queue") else "off"
+        self._sync_loop_button()
 
     def update_progress_display(self) -> None:
         if self.total_duration > 0 and self.is_playing and not self.is_paused:
@@ -2610,8 +2914,11 @@ class MainWindow(QMainWindow):
             self.is_playing = True
             self.is_paused = False
             self.playback_control_btn.setEnabled(True)
+            self.prev_btn.setEnabled(True)
             self.skip_btn.setEnabled(True)
-            self.playback_control_btn.set_vector_icon("pause", 18)
+            self.loop_btn.setEnabled(True)
+            self.progress_bar.set_seekable(duration > 0)
+            self.playback_control_btn.set_vector_icon("pause", 17)
             self.playback_control_btn.setToolTip(self.tr.t("pause"))
             if duration > 0:
                 self.progress_timer.start()
@@ -2621,8 +2928,12 @@ class MainWindow(QMainWindow):
             self.is_playing = False
             self.is_paused = False
             self.playback_control_btn.setEnabled(False)
+            online = bool(self.bot_thread and self.bot_thread.is_running)
+            self.prev_btn.setEnabled(online)
             self.skip_btn.setEnabled(False)
-            self.playback_control_btn.set_vector_icon("pause", 18)
+            self.loop_btn.setEnabled(online)
+            self.progress_bar.set_seekable(False)
+            self.playback_control_btn.set_vector_icon("pause", 17)
             self.playback_control_btn.setToolTip(self.tr.t("pause"))
             self.progress_timer.stop()
             self._tray_update_playback_actions()
@@ -2712,6 +3023,14 @@ class MainWindow(QMainWindow):
     def skip_track(self) -> None:
         if self.bot_thread and self.bot_thread.is_running:
             self.bot_thread.skip_signal.emit()
+
+    def prev_track(self) -> None:
+        if self.bot_thread and self.bot_thread.is_running:
+            self.bot_thread.prev_signal.emit()
+
+    def cycle_loop_mode(self) -> None:
+        if self.bot_thread and self.bot_thread.is_running:
+            self.bot_thread.cycle_loop_signal.emit()
 
     def clear_queue(self) -> None:
         if self.bot_thread and self.bot_thread.is_running:
@@ -2963,6 +3282,7 @@ class MainWindow(QMainWindow):
         self.config.show_album_art = self.show_album_art_check.isChecked()
         self.config.exclude_repeats = self.exclude_repeats_check.isChecked()
         self.config.normalize_audio = self.normalize_audio_check.isChecked()
+        self.config.restore_session = self.restore_session_check.isChecked()
         self.config.wallpaper_enabled = self.wallpaper_enable_check.isChecked()
         self.config.wallpaper_path = self.wallpaper_path_display.text().strip()
         self.config.startup_song_path = self.startup_song_path_display.text().strip()
@@ -3049,6 +3369,7 @@ class MainWindow(QMainWindow):
             self.wallpaper_enable_check,
             self.exclude_repeats_check,
             self.normalize_audio_check,
+            self.restore_session_check,
             self.enable_role_protection,
             self.control_role_id_input,
             self.admin_role_id_input,
@@ -3091,6 +3412,7 @@ class MainWindow(QMainWindow):
         self.startup_song_path_display.setText(self.config.startup_song_path or "")
         self.exclude_repeats_check.setChecked(self.config.exclude_repeats)
         self.normalize_audio_check.setChecked(self.config.normalize_audio)
+        self.restore_session_check.setChecked(self.config.restore_session)
 
         self.enable_role_protection.setChecked(self.config.role_control_enabled)
         self.control_role_id_input.setText(str(self.config.control_role_id) if self.config.control_role_id else "")
@@ -3138,11 +3460,13 @@ class MainWindow(QMainWindow):
         if self._scan_worker is not None and self._scan_worker.isRunning():
             return
         self.refresh_btn.setEnabled(False)
+        self.refresh_btn.start_spin()
         self._scan_worker = LibraryScanWorker(self.config, force=force, parent=self)
         self._scan_worker.scanned.connect(self._on_background_scan_finished)
         self._scan_worker.start()
 
     def _on_background_scan_finished(self, files: list[dict]) -> None:
+        self.refresh_btn.stop_spin()
         self.refresh_btn.setEnabled(True)
         self.update_music_list(files)
         if self.bot_thread and self.bot_thread.is_running:
@@ -3231,6 +3555,8 @@ class MainWindow(QMainWindow):
             self.bot_control_btn.set_vector_icon("stop", 17)
             self.bot_control_btn.update_style()
             self.bot_control_btn.setEnabled(True)
+            self.prev_btn.setEnabled(True)
+            self.loop_btn.setEnabled(True)
             self.queue_clear_btn.setEnabled(True)
             self.server_combo.setEnabled(True)
             self.voice_channel_combo.setEnabled(True)
@@ -3249,8 +3575,13 @@ class MainWindow(QMainWindow):
             if not self._stopping_bot:
                 self.bot_control_btn.setEnabled(True)
             self.playback_control_btn.setEnabled(False)
-            self.playback_control_btn.set_vector_icon("pause", 18)
+            self.playback_control_btn.set_vector_icon("pause", 17)
+            self.prev_btn.setEnabled(False)
             self.skip_btn.setEnabled(False)
+            self.loop_btn.setEnabled(False)
+            self.loop_mode = "off"
+            self._sync_loop_button()
+            self.progress_bar.set_seekable(False)
             self.queue_clear_btn.setEnabled(False)
             self._render_queue_snapshot(None)
             self.now_playing_label.setText(self._placeholder_not_playing_text())
@@ -3296,6 +3627,7 @@ class MainWindow(QMainWindow):
         self.bot_thread.update_progress_signal.connect(self.on_bot_progress_updated)
         self.bot_thread.volume_synced_signal.connect(self.on_volume_synced_from_bot)
         self.bot_thread.playback_settings_synced_signal.connect(self.on_playback_settings_synced)
+        self.bot_thread.loop_mode_changed_signal.connect(self.on_loop_mode_synced)
         self.bot_thread.bot_info_signal.connect(self.update_bot_info)
         self.bot_thread.guilds_updated.connect(self.update_guilds_list)
         self.bot_thread.pause_state_signal.connect(self.update_playback_button_from_discord)
@@ -3581,7 +3913,12 @@ class MainWindow(QMainWindow):
         thread.stop()
 
         if wait_blocking:
-            thread.wait(3000)
+            if not thread.wait(5000) and thread.loop and thread.loop.is_running():
+                try:
+                    thread.loop.call_soon_threadsafe(thread.loop.stop)
+                except Exception:
+                    pass
+                thread.wait(1500)
             self._finalize_stopped_thread(thread)
         else:
             QTimer.singleShot(4000, lambda t=thread: self._finalize_stopped_thread(t))
@@ -3632,8 +3969,18 @@ class MainWindow(QMainWindow):
         self._force_quit = True
         self.close()
 
+    def _should_minimize_to_tray(self) -> bool:
+        return bool(
+            self._tray_icon
+            and self._tray_icon.isVisible()
+            and not getattr(self, "_force_quit", False)
+            and self.bot_thread
+            and self.bot_thread.is_running
+            and (self.is_playing or self.is_paused or self._np_state in ("playing", "sleeping"))
+        )
+
     def closeEvent(self, event) -> None:
-        if self._tray_icon and self._tray_icon.isVisible() and not getattr(self, "_force_quit", False):
+        if self._should_minimize_to_tray():
             event.ignore()
             self.hide()
             self._tray_icon.showMessage(
@@ -3645,7 +3992,11 @@ class MainWindow(QMainWindow):
             return
 
         if self.bot_thread and self.bot_thread.is_running:
-            msg_box = QMessageBox(self)
+            msg_parent = self if self.isVisible() else None
+            msg_box = QMessageBox(msg_parent)
+            if msg_parent is None:
+                msg_box.setWindowFlags(msg_box.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+                msg_box.setWindowIcon(self.windowIcon())
             msg_box.setWindowTitle(self.tr.t("confirm_close_title"))
             msg_box.setText(self.tr.t("confirm_close_message"))
             msg_box.setIcon(QMessageBox.Icon.Question)
@@ -3660,15 +4011,26 @@ class MainWindow(QMainWindow):
 
         self.save_settings()
         self.stop_bot(wait_blocking=True)
+        ipc_server = getattr(self, "_ipc_server", None)
+        if ipc_server is not None:
+            try:
+                ipc_server.close()
+            except Exception:
+                pass
+            QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
         if self._tray_icon:
             self._tray_icon.hide()
+            self._tray_icon.deleteLater()
+            self._tray_icon = None
         sys.stderr = sys.__stderr__
         event.accept()
+        QApplication.quit()
 
 
 def main() -> None:
     ensure_app_file_logging()
     app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
     app.setFont(QFont("Segoe UI", 10))
 
     probe = QLocalSocket()
@@ -3759,6 +4121,8 @@ def main() -> None:
         )
 
     if ipc_server.listen(SINGLE_INSTANCE_KEY):
+        window._ipc_server = ipc_server
+
         def _on_ipc_connection() -> None:
             conn = ipc_server.nextPendingConnection()
             if conn is not None:
@@ -3766,7 +4130,15 @@ def main() -> None:
                 conn.close()
             window._tray_show_window()
 
+        def _cleanup_ipc() -> None:
+            try:
+                ipc_server.close()
+            except Exception:
+                pass
+            QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+
         ipc_server.newConnection.connect(_on_ipc_connection)
+        app.aboutToQuit.connect(_cleanup_ipc)
 
     window.show()
     window.raise_()

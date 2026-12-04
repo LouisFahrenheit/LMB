@@ -9,6 +9,7 @@ import tempfile
 from lmb import APP_VERSION
 
 CONFIG_FILE = "bot_settings.json"
+SESSION_FILE = "playback_session.json"
 LOG_FILE_NAME = "local_music_bot.log"
 LOG_MAX_BYTES = 2 * 1024 * 1024
 LOG_BACKUP_COUNT = 5

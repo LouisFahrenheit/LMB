@@ -24,6 +24,23 @@ _SVG_PATHS: dict[str, str] = {
         '<polygon points="5 4 15 12 5 20 5 4" fill="{color}" stroke="{color}"/>'
         '<line x1="19" y1="5" x2="19" y2="19" stroke-width="2.4"/>'
     ),
+    "prev": (
+        '<polygon points="19 4 9 12 19 20 19 4" fill="{color}" stroke="{color}"/>'
+        '<line x1="5" y1="5" x2="5" y2="19" stroke-width="2.4"/>'
+    ),
+    "repeat": (
+        '<polyline points="17 1 21 5 17 9"/>'
+        '<path d="M3 11V9a4 4 0 0 1 4-4h14"/>'
+        '<polyline points="7 23 3 19 7 15"/>'
+        '<path d="M21 13v2a4 4 0 0 1-4 4H3"/>'
+    ),
+    "repeat_1": (
+        '<polyline points="17 1 21 5 17 9"/>'
+        '<path d="M3 11V9a4 4 0 0 1 4-4h14"/>'
+        '<polyline points="7 23 3 19 7 15"/>'
+        '<path d="M21 13v2a4 4 0 0 1-4 4H3"/>'
+        '<path d="M11 9.5h1.5v5.5" stroke-width="2.1"/>'
+    ),
     "volume_2": (
         '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="{color}"/>'
         '<path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>'

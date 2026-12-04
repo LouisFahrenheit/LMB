@@ -1,6 +1,158 @@
 import asyncio
+import cmath
+import json
+import math
+import os
+import struct
+import time
 from typing import Optional
 import discord
+
+from lmb.paths import SESSION_FILE, resource_path
+
+LOOP_MODES = ("off", "track", "queue")
+
+
+def next_loop_mode(current: str) -> str:
+    if current not in LOOP_MODES:
+        return "track"
+    return LOOP_MODES[(LOOP_MODES.index(current) + 1) % len(LOOP_MODES)]
+
+
+def parse_seek_seconds(raw: object) -> Optional[int]:
+    """Разбирает секунды ('90') или таймкод ('1:30', '01:02:03') в целые секунды >= 0."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = int(raw)
+        return val if val >= 0 else None
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if ":" in text:
+        parts = text.split(":")
+        if len(parts) not in (2, 3):
+            return None
+        try:
+            nums = [int(p) for p in parts]
+        except ValueError:
+            return None
+        if any(n < 0 for n in nums):
+            return None
+        if len(nums) == 2:
+            if nums[1] >= 60:
+                return None
+            return nums[0] * 60 + nums[1]
+        if nums[1] >= 60 or nums[2] >= 60:
+            return None
+        return nums[0] * 3600 + nums[1] * 60 + nums[2]
+    try:
+        sec = int(float(text))
+    except ValueError:
+        return None
+    return sec if sec >= 0 else None
+
+
+def save_playback_session(data: dict, session_path: Optional[str] = None) -> None:
+    target = session_path or resource_path(SESSION_FILE)
+    tmp_path = f"{target}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+
+
+def load_playback_session(session_path: Optional[str] = None) -> Optional[dict]:
+    target = session_path or resource_path(SESSION_FILE)
+    if not os.path.isfile(target):
+        return None
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def clear_playback_session(session_path: Optional[str] = None) -> None:
+    target = session_path or resource_path(SESSION_FILE)
+    try:
+        if os.path.exists(target):
+            os.remove(target)
+    except Exception:
+        pass
+
+_FFT_N = 128
+_SPECTRUM_BANDS = 26
+_HANN_WINDOW = tuple(0.5 * (1.0 - math.cos(2.0 * math.pi * i / (_FFT_N - 1))) for i in range(_FFT_N))
+_BITREV = tuple(int(f"{i:07b}"[::-1], 2) for i in range(_FFT_N))
+_TWIDDLES = tuple(
+    tuple(cmath.exp(-2j * math.pi * k / size) for k in range(size // 2))
+    for size in (2, 4, 8, 16, 32, 64, 128)
+)
+_BAND_BINS = (
+    (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9),
+    (9, 10), (10, 12), (12, 14), (14, 16), (16, 18), (18, 20), (20, 23),
+    (23, 26), (26, 29), (29, 32), (32, 36), (36, 40), (40, 44), (44, 48),
+    (48, 52), (52, 56), (56, 60), (60, 64),
+)
+_latest_spectrum: tuple[float, tuple[float, ...]] = (0.0, (0.0,) * _SPECTRUM_BANDS)
+
+
+def compute_spectrum_bars(pcm_bytes: bytes, volume: float = 1.0) -> tuple[float, ...]:
+    """Вычисляет 26 полос спектра (0.0..1.0) из 16-битного стерео PCM-фрейма (48 кГц)."""
+    if len(pcm_bytes) < _FFT_N * 16:
+        return (0.0,) * _SPECTRUM_BANDS
+
+    inv_scale = 1.0 / (32768.0 * max(volume, 0.05)) if volume > 0.0 else 0.0
+    if inv_scale == 0.0:
+        return (0.0,) * _SPECTRUM_BANDS
+
+    # Берем каждый 4-й стерео-сэмпл (~12 кГц) и смешиваем L+R в моно с окном Ханна
+    samples = [0j] * _FFT_N
+    for i in range(_FFT_N):
+        left, right = struct.unpack_from("<hh", pcm_bytes, i * 16)
+        mono = (left + right) * 0.5 * inv_scale
+        samples[_BITREV[i]] = complex(mono * _HANN_WINDOW[i], 0.0)
+
+    size = 2
+    for stage_twiddles in _TWIDDLES:
+        half = size // 2
+        for start in range(0, _FFT_N, size):
+            for k in range(half):
+                t = stage_twiddles[k] * samples[start + k + half]
+                u = samples[start + k]
+                samples[start + k] = u + t
+                samples[start + k + half] = u - t
+        size *= 2
+
+    mags = [abs(samples[b]) for b in range(64)]
+    bars: list[float] = []
+    for idx, (lo, hi) in enumerate(_BAND_BINS):
+        peak = max(mags[lo:hi]) if hi > lo else mags[lo]
+        # Легкая коррекция ВЧ и нелинейное усиление для выразительной динамики
+        tilt = 1.0 + idx * 0.055
+        val = math.log1p(peak * 0.85 * tilt) / math.log1p(12.0)
+        if val > 0.0:
+            val = val ** 0.78
+        bars.append(min(1.0, max(0.0, val)))
+    return tuple(bars)
+
+
+def get_latest_spectrum(max_age: float = 0.25) -> Optional[tuple[float, ...]]:
+    ts, bars = _latest_spectrum
+    if (time.monotonic() - ts) > max_age:
+        return None
+    return bars
+
+
+def clear_latest_spectrum() -> None:
+    global _latest_spectrum
+    _latest_spectrum = (0.0, (0.0,) * _SPECTRUM_BANDS)
 
 
 class PlaylistQueue:
@@ -76,9 +228,12 @@ class TrackedAudioSource(discord.PCMVolumeTransformer):
         self._frames_read = 0
 
     def read(self) -> bytes:
+        global _latest_spectrum
         data = super().read()
         if data:
             self._frames_read += 1
+            if (self._frames_read & 1) == 0 and len(data) >= 2048:
+                _latest_spectrum = (time.monotonic(), compute_spectrum_bars(data, self.volume))
         return data
 
     @property
@@ -120,6 +275,9 @@ class GuildPlaybackState:
         self.play_lock = asyncio.Lock()
         self.play_generation: int = 0
         self.current_song: Optional[dict] = None
+        self.loop_mode: str = "off"  # "off" | "track" | "queue"
+        self.history: list[str] = []
+        self.restored_resume: Optional[dict] = None
 
         self.manual_paused: bool = False
         self.idle_sleeping: bool = False
@@ -149,6 +307,22 @@ class GuildPlaybackState:
                 task.cancel()
                 return True
         return False
+
+    def push_history(self, file_path: str, max_items: int = 30) -> None:
+        if not file_path:
+            return
+        if self.history and self.history[-1] == file_path:
+            return
+        self.history.append(file_path)
+        if len(self.history) > max_items:
+            del self.history[:-max_items]
+
+    def pop_previous(self) -> Optional[str]:
+        while self.history:
+            candidate = self.history.pop()
+            if candidate and os.path.isfile(candidate):
+                return candidate
+        return None
 
     @property
     def elapsed_seconds(self) -> int:

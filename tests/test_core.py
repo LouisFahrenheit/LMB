@@ -143,6 +143,84 @@ class CoreLogicTests(unittest.TestCase):
             self.assertTrue(chunk)
         self.assertEqual(src.elapsed_seconds, 35)
 
+    def test_pcm_spectrum_computation(self):
+        import math
+        import struct
+        from lmb.player import clear_latest_spectrum, compute_spectrum_bars, get_latest_spectrum
+
+        clear_latest_spectrum()
+        self.assertIsNone(get_latest_spectrum())
+
+        silence = b"\x00" * 3840
+        self.assertEqual(compute_spectrum_bars(silence, volume=1.0), (0.0,) * 26)
+
+        # 440 Hz stereo sine at 48 kHz (960 frames)
+        pcm = bytearray(3840)
+        for i in range(960):
+            sample = int(16000 * math.sin(2.0 * math.pi * 440.0 * i / 48000.0))
+            struct.pack_into("<hh", pcm, i * 4, sample, sample)
+        bars = compute_spectrum_bars(bytes(pcm), volume=0.5)
+        self.assertEqual(len(bars), 26)
+        self.assertTrue(all(0.0 <= b <= 1.0 for b in bars))
+        self.assertGreater(max(bars), 0.1)
+
+    def test_seek_parser_loop_history_and_session_persistence(self):
+        from lmb.player import (
+            GuildPlaybackState,
+            clear_playback_session,
+            load_playback_session,
+            next_loop_mode,
+            parse_seek_seconds,
+            save_playback_session,
+        )
+
+        self.assertEqual(parse_seek_seconds("90"), 90)
+        self.assertEqual(parse_seek_seconds("1:30"), 90)
+        self.assertEqual(parse_seek_seconds("01:02:03"), 3723)
+        self.assertEqual(parse_seek_seconds(45), 45)
+        self.assertIsNone(parse_seek_seconds("1:75"))
+        self.assertIsNone(parse_seek_seconds("-5"))
+        self.assertIsNone(parse_seek_seconds("abc"))
+
+        self.assertEqual(next_loop_mode("off"), "track")
+        self.assertEqual(next_loop_mode("track"), "queue")
+        self.assertEqual(next_loop_mode("queue"), "off")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            existing_paths = []
+            for idx in range(35):
+                p = os.path.join(tmp, f"t{idx}.mp3")
+                with open(p, "wb") as fh:
+                    fh.write(b"x")
+                existing_paths.append(p)
+
+            st = GuildPlaybackState()
+            for p in existing_paths:
+                st.push_history(p)
+            # Duplicate push at tail is ignored, cap is 30
+            st.push_history(existing_paths[-1])
+            self.assertEqual(len(st.history), 30)
+            self.assertEqual(st.history[0], existing_paths[5])
+
+            # Deleted file is skipped on pop_previous
+            os.remove(existing_paths[-1])
+            self.assertEqual(st.pop_previous(), existing_paths[-2])
+
+            sess_file = os.path.join(tmp, "session.json")
+            payload = {
+                "guild_id": 42,
+                "current_path": existing_paths[0],
+                "position": 77,
+                "is_user": True,
+                "user_queue": [existing_paths[1]],
+                "loop_mode": "queue",
+            }
+            save_playback_session(payload, session_path=sess_file)
+            loaded = load_playback_session(session_path=sess_file)
+            self.assertEqual(loaded, payload)
+            clear_playback_session(session_path=sess_file)
+            self.assertIsNone(load_playback_session(session_path=sess_file))
+
     def test_bot_service_commands_and_reconnect_policy(self):
         import discord
         from discord.ext import commands
@@ -177,7 +255,7 @@ class CoreLogicTests(unittest.TestCase):
         prefix_names = {cmd.name for cmd in bt.bot.commands}
         slash_names = {cmd.name for cmd in bt.bot.tree.get_commands()}
         expected = {
-            "play", "playnext", "skip", "stop", "pause", "resume",
+            "play", "playnext", "prev", "skip", "seek", "loop", "stop", "pause", "resume",
             "queue", "current", "clear", "volume", "shuffle",
             "sequential", "autoplay", "delete", "help",
         }
@@ -270,6 +348,14 @@ class CoreLogicTests(unittest.TestCase):
             self.assertIn("(1)", win.tabs.tabText(1))
             self.assertEqual(win.queue_list.count(), 4)  # 2 headers + 2 items
             win.bot_thread = None
+
+            # Проверка иконочных кнопок обновления и клик-фидбэка
+            self.assertEqual(win.refresh_btn.text(), "")
+            self.assertEqual(win.refresh_channels_btn.text(), "")
+            win.refresh_btn.spin_once(ms=10)
+            self.assertTrue(win.refresh_btn._spinning)
+            win.refresh_btn.trigger_flash()
+            self.assertGreater(win.refresh_btn._flash_alpha, 0.0)
 
             win._force_quit = True
             win.close()
@@ -492,8 +578,201 @@ class SleepStateMachineTests(unittest.IsolatedAsyncioTestCase):
                 ) as resp:
                     self.assertEqual(resp.status, 200)
                 bt.on_queue_item_action.assert_called_once_with("move_next", "temp_playlist", 0, "valid.mp3")
+
+                # Переключение loop через /api/action и проверка в /api/status
+                async with session.post(f"{base}/api/action", json={"action": "loop"}) as resp:
+                    self.assertEqual(resp.status, 200)
+                async with session.get(f"{base}/api/status") as resp:
+                    st_after = await resp.json()
+                    self.assertEqual(st_after["loop_mode"], "track")
+
+                # WebSocket спектра отдаёт валидный JSON-массив
+                async with session.ws_connect(f"{base}/ws/spectrum") as ws:
+                    parsed = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                    self.assertIsInstance(parsed, list)
         finally:
             await bt._web_server.stop()
+
+    async def test_discord_player_card_and_silent_skip(self):
+        from lmb.bot_service import DiscordBotThread
+
+        cfg = BotConfig()
+        cfg.volume = 0.4
+        cfg.autoplay_enabled = True
+        tr = Translator("ru")
+        bt = DiscordBotThread(cfg, tr)
+        bt.is_running = True
+
+        guild = MagicMock(spec=discord.Guild)
+        guild.id = 77
+        vc_channel = MagicMock(spec=discord.VoiceChannel)
+        vc_channel.id = 888
+        vc_channel.name = "Music"
+        vc_client = MagicMock(spec=discord.VoiceClient)
+        vc_client.is_playing.return_value = True
+        vc_client.is_paused.return_value = False
+        vc_client.channel = vc_channel
+        guild.voice_client = vc_client
+
+        bt.bot = MagicMock()
+        bt.bot.get_guild.return_value = guild
+
+        st = bt._state(guild.id)
+        st.current_song = {"path": "song1.mp3", "name": "Lucid Dream", "duration": 200, "is_user": True}
+        st.queue.add_user_track("song2.mp3")
+
+        embed = bt._build_player_embed(guild.id)
+        self.assertEqual(embed.title, "Lucid Dream")
+        self.assertEqual(len(embed.fields), 4)  # duration, volume, mode, up next
+
+        view = bt._build_player_view(guild.id)
+        self.assertEqual(len(view.children), 5)
+        self.assertEqual(view.children[0].label, tr.t("dc_btn_prev"))
+        self.assertEqual(view.children[3].label, tr.t("dc_btn_loop_off"))
+
+        ctx = MagicMock()
+        ctx.guild = guild
+        ctx.send = AsyncMock()
+        bt._start_next_or_autoplay = AsyncMock()
+        await bt.skip_track(ctx, silent=True)
+        ctx.send.assert_not_awaited()
+        bt._start_next_or_autoplay.assert_awaited_once()
+
+    async def test_prev_loop_and_session_restore(self):
+        from lmb.bot_service import DiscordBotThread
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = os.path.join(tmp, "first.mp3")
+            p2 = os.path.join(tmp, "second.mp3")
+            for p in (p1, p2):
+                with open(p, "wb") as fh:
+                    fh.write(b"audio")
+
+            cfg = BotConfig()
+            self.assertFalse(cfg.restore_session)
+            tr = Translator("ru")
+            bt_off = DiscordBotThread(cfg, tr)
+            bt_off._pending_session = {"guild_id": 99, "current_path": p1, "position": 30}
+            bt_off._apply_pending_session(99)
+            self.assertIsNone(bt_off._state(99).restored_resume)
+
+            cfg.restore_session = True
+            bt = DiscordBotThread(cfg, tr)
+            bt.is_running = True
+
+            guild = MagicMock(spec=discord.Guild)
+            guild.id = 99
+            vc_channel = MagicMock(spec=discord.VoiceChannel)
+            vc_channel.id = 111
+            vc_channel.name = "Voice"
+            vc_client = MagicMock(spec=discord.VoiceClient)
+            vc_client.is_connected.return_value = True
+            vc_client.is_playing.return_value = True
+            vc_client.is_paused.return_value = False
+            vc_client.channel = vc_channel
+            guild.voice_client = vc_client
+
+            bt.bot = MagicMock()
+            bt.bot.get_guild.return_value = guild
+            bt.play_audio = AsyncMock()
+
+            # 1. Восстановление сохранённой сессии на точной секунде
+            bt._pending_session = {
+                "guild_id": 99,
+                "current_path": p1,
+                "position": 64,
+                "is_user": True,
+                "user_queue": [p2],
+                "loop_mode": "queue",
+            }
+            bt._apply_pending_session(99)
+            st = bt._state(99)
+            self.assertEqual(st.loop_mode, "queue")
+            self.assertEqual(st.queue.user_queue, [p2])
+
+            ctx = MagicMock()
+            ctx.guild = guild
+            await bt._start_next_or_autoplay(ctx, 99)
+            bt.play_audio.assert_awaited_once_with(
+                ctx, p1, is_user=True, start_seconds=64, allow_startup_song=False
+            )
+
+            # 2. Loop 'track' повторяет завершившийся трек
+            bt.play_audio.reset_mock()
+            st.loop_mode = "track"
+            st.play_generation = 5
+            st.current_song = {"path": p1, "name": "first", "is_user": True, "duration": 180}
+            await bt._on_track_finished(99, 5, None)
+            self.assertEqual(bt.play_audio.await_args.args[1], p1)
+
+            # 3. Prev возвращает предыдущий трек и ставит текущий в начало очереди
+            bt.play_audio.reset_mock()
+            st.loop_mode = "off"
+            st.push_history(p1)
+            st.current_song = {"path": p2, "name": "second", "is_user": True, "duration": 180}
+            await bt.prev_track(ctx, silent=True)
+            self.assertEqual(st.queue.user_queue[0], p2)
+            self.assertEqual(bt.play_audio.await_args.args[1], p1)
+
+    async def test_startup_song_plays_on_auto_connect(self):
+        from lmb.bot_service import DiscordBotThread
+
+        with tempfile.TemporaryDirectory() as tmp:
+            intro = os.path.join(tmp, "intro.mp3")
+            with open(intro, "wb") as fh:
+                fh.write(b"audio")
+
+            cfg = BotConfig()
+            cfg.auto_connect_enabled = True
+            cfg.autoplay_enabled = False
+            cfg.startup_song_path = intro
+            cfg.default_guild_id = 123
+            cfg.default_voice_channel_id = 456
+            cfg.default_text_channel_id = 789
+
+            bt = DiscordBotThread(cfg, Translator("ru"))
+            bt.is_running = True
+
+            guild = MagicMock(spec=discord.Guild)
+            guild.id = 123
+            guild.name = "TestGuild"
+
+            human = MagicMock()
+            human.bot = False
+            vc_channel = MagicMock(spec=discord.VoiceChannel)
+            vc_channel.id = 456
+            vc_channel.name = "Music"
+            vc_channel.members = [human]
+
+            text_channel = MagicMock()
+            text_channel.id = 789
+            text_channel.send = AsyncMock()
+
+            vc_client = MagicMock(spec=discord.VoiceClient)
+            vc_client.is_connected.return_value = True
+            vc_client.is_playing.return_value = False
+            vc_client.is_paused.return_value = False
+            vc_client.channel = vc_channel
+            guild.voice_client = vc_client
+
+            def _get_channel(cid):
+                if cid == 456:
+                    return vc_channel
+                if cid == 789:
+                    return text_channel
+                return None
+
+            guild.get_channel.side_effect = _get_channel
+            bt.bot = MagicMock()
+            bt.bot.get_guild.return_value = guild
+            bt._connect_voice_safe = AsyncMock(return_value=(vc_client, True))
+            bt.play_audio = AsyncMock()
+
+            ok = await bt.auto_connect_to_channel(is_reconnect=False)
+            self.assertTrue(ok)
+            bt.play_audio.assert_awaited_once()
+            self.assertEqual(bt.play_audio.await_args.args[1], intro)
+            self.assertTrue(bt._state(123).startup_song_played)
 
 
 if __name__ == "__main__":

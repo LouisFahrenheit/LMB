@@ -19,7 +19,16 @@ from lmb.library import (
     scan_music_folder_files,
     search_tracks,
 )
-from lmb.player import GuildPlaybackState, create_ffmpeg_source
+from lmb.player import (
+    LOOP_MODES,
+    GuildPlaybackState,
+    clear_playback_session,
+    create_ffmpeg_source,
+    load_playback_session,
+    next_loop_mode,
+    parse_seek_seconds,
+    save_playback_session,
+)
 from lmb.web_ui import BotWebServer
 
 DISCORD_MAX_MESSAGE_LEN = 1950
@@ -197,6 +206,143 @@ class DeleteConfirmView(discord.ui.View):
         await interaction.response.edit_message(content=self.bot_thread.tr.t("delete_cancelled"), view=None)
 
 
+class PlayerControlView(discord.ui.View):
+    """Интерактивная панель управления плеером (1 ряд из 5 кнопок: Назад, Пауза, Пропустить, Повтор, Стоп)."""
+
+    def __init__(
+        self,
+        bot_thread: "DiscordBotThread",
+        guild_id: int,
+        *,
+        is_paused: bool = False,
+        loop_mode: str = "off",
+    ):
+        super().__init__(timeout=None)
+        self.bot_thread = bot_thread
+        self.guild_id = guild_id
+        tr = bot_thread.tr
+
+        prev_btn = discord.ui.Button(
+            label=tr.t("dc_btn_prev"),
+            style=discord.ButtonStyle.secondary,
+            row=0,
+        )
+        prev_btn.callback = self._on_prev
+        self.add_item(prev_btn)
+
+        pause_btn = discord.ui.Button(
+            label=tr.t("dc_btn_resume") if is_paused else tr.t("dc_btn_pause"),
+            style=discord.ButtonStyle.success if is_paused else discord.ButtonStyle.primary,
+            row=0,
+        )
+        pause_btn.callback = self._on_pause
+        self.add_item(pause_btn)
+
+        skip_btn = discord.ui.Button(
+            label=tr.t("dc_btn_skip"),
+            style=discord.ButtonStyle.secondary,
+            row=0,
+        )
+        skip_btn.callback = self._on_skip
+        self.add_item(skip_btn)
+
+        mode_key = loop_mode if loop_mode in LOOP_MODES else "off"
+        loop_btn = discord.ui.Button(
+            label=tr.t(f"dc_btn_loop_{mode_key}"),
+            style=discord.ButtonStyle.success if mode_key != "off" else discord.ButtonStyle.secondary,
+            row=0,
+        )
+        loop_btn.callback = self._on_loop
+        self.add_item(loop_btn)
+
+        stop_btn = discord.ui.Button(
+            label=tr.t("dc_btn_stop"),
+            style=discord.ButtonStyle.danger,
+            row=0,
+        )
+        stop_btn.callback = self._on_stop
+        self.add_item(stop_btn)
+
+    async def _on_prev(self, interaction: discord.Interaction):
+        cfg = self.bot_thread.config
+        if not check_interaction_roles(interaction, cfg.control_role_id, cfg.admin_role_id, check_admin=False):
+            await interaction.response.send_message(self.bot_thread.tr.t("no_permission"), ephemeral=True)
+            return
+        guild = interaction.guild
+        if not guild:
+            return
+        await interaction.response.defer(ephemeral=True)
+        await self.bot_thread.prev_track(InteractionReplyContext(interaction), silent=True)
+
+    async def _on_pause(self, interaction: discord.Interaction):
+        cfg = self.bot_thread.config
+        if not check_interaction_roles(interaction, cfg.control_role_id, cfg.admin_role_id, check_admin=False):
+            await interaction.response.send_message(self.bot_thread.tr.t("no_permission"), ephemeral=True)
+            return
+        guild = interaction.guild
+        if not guild:
+            return
+        vc = guild.voice_client
+        state = self.bot_thread._state(guild.id)
+        if vc and vc.is_playing():
+            vc.pause()
+            state.manual_paused = True
+            self.bot_thread.pause_state_signal.emit(True)
+            self.bot_thread.log(self.bot_thread.tr.t("paused_log"))
+        elif vc and vc.is_paused():
+            vc.resume()
+            state.manual_paused = False
+            state.idle_sleeping = False
+            state.sleep_mode = ""
+            self.bot_thread.pause_state_signal.emit(False)
+            self.bot_thread.log(self.bot_thread.tr.t("resumed_log"))
+        else:
+            await interaction.response.send_message(self.bot_thread.tr.t("nothing_playing"), ephemeral=True)
+            return
+        embed = self.bot_thread._build_player_embed(guild.id)
+        view = self.bot_thread._build_player_view(guild.id)
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    async def _on_skip(self, interaction: discord.Interaction):
+        cfg = self.bot_thread.config
+        if not check_interaction_roles(interaction, cfg.control_role_id, cfg.admin_role_id, check_admin=False):
+            await interaction.response.send_message(self.bot_thread.tr.t("no_permission"), ephemeral=True)
+            return
+        guild = interaction.guild
+        if not guild:
+            return
+        await interaction.response.defer()
+        vc = guild.voice_client
+        ctx = self.bot_thread._make_headless_ctx(guild, vc.channel if vc else None)
+        await self.bot_thread.skip_track(ctx, silent=True)
+
+    async def _on_loop(self, interaction: discord.Interaction):
+        cfg = self.bot_thread.config
+        if not check_interaction_roles(interaction, cfg.control_role_id, cfg.admin_role_id, check_admin=False):
+            await interaction.response.send_message(self.bot_thread.tr.t("no_permission"), ephemeral=True)
+            return
+        guild = interaction.guild
+        if not guild:
+            return
+        self.bot_thread.set_loop_mode(guild.id, update_discord_card=False)
+        embed = self.bot_thread._build_player_embed(guild.id)
+        view = self.bot_thread._build_player_view(guild.id)
+        await interaction.response.edit_message(content=None, embed=embed, view=view)
+
+    async def _on_stop(self, interaction: discord.Interaction):
+        cfg = self.bot_thread.config
+        if not check_interaction_roles(interaction, None, cfg.admin_role_id, check_admin=True):
+            await interaction.response.send_message(self.bot_thread.tr.t("no_permission"), ephemeral=True)
+            return
+        guild = interaction.guild
+        if not guild:
+            return
+        await interaction.response.defer()
+        vc = guild.voice_client
+        ctx = self.bot_thread._make_headless_ctx(guild, vc.channel if vc else None)
+        await self.bot_thread.stop_playback(ctx, silent=True)
+
+
 class DiscordBotThread(QThread):
     log_signal = pyqtSignal(str)
     error_signal = pyqtSignal(str)
@@ -212,6 +358,10 @@ class DiscordBotThread(QThread):
     pause_signal = pyqtSignal()
     resume_signal = pyqtSignal()
     skip_signal = pyqtSignal()
+    prev_signal = pyqtSignal()
+    seek_signal = pyqtSignal(int)
+    cycle_loop_signal = pyqtSignal()
+    loop_mode_changed_signal = pyqtSignal(str)
     clear_queue_signal = pyqtSignal()
     stop_voice_signal = pyqtSignal()
     update_progress_signal = pyqtSignal(int, int)
@@ -252,6 +402,8 @@ class DiscordBotThread(QThread):
         self._watchdog_task: Optional[asyncio.Task] = None
         self._library_watch_task: Optional[asyncio.Task] = None
         self._progress_task: Optional[asyncio.Task] = None
+        self._pending_session: Optional[dict] = load_playback_session() if config.restore_session else None
+        self._session_saved_on_shutdown: bool = False
 
         self.update_volume_signal.connect(self.on_volume_update)
         self.add_track_from_gui.connect(self.on_add_track_from_gui)
@@ -260,6 +412,9 @@ class DiscordBotThread(QThread):
         self.pause_signal.connect(self.on_pause)
         self.resume_signal.connect(self.on_resume)
         self.skip_signal.connect(self.on_skip)
+        self.prev_signal.connect(self.on_prev)
+        self.seek_signal.connect(self.on_seek)
+        self.cycle_loop_signal.connect(self.on_cycle_loop)
         self.clear_queue_signal.connect(self.on_clear_queue)
         self.stop_voice_signal.connect(self.on_stop_voice)
         self.queue_item_action_signal.connect(self.on_queue_item_action)
@@ -582,14 +737,206 @@ class DiscordBotThread(QThread):
         text_ch = self._resolve_text_channel(guild, state)
         return HeadlessContext(self.bot, guild, text_ch, voice_channel)
 
+    def _build_player_embed(self, guild_id: int, status_override: str = "") -> discord.Embed:
+        state = self._state(guild_id)
+        tr = self.tr
+        guild = self.bot.get_guild(guild_id) if self.bot else None
+        vc = guild.voice_client if guild else None
+
+        if status_override == "sleeping" or state.idle_sleeping:
+            embed = discord.Embed(
+                title=tr.t("sleeping_status"),
+                description=tr.t("dc_card_sleeping"),
+                color=0x5C6BC0,
+            )
+            return embed
+
+        if status_override == "stopped" or not state.current_song:
+            embed = discord.Embed(
+                title=tr.t("dc_card_stopped"),
+                color=0x616161,
+            )
+            return embed
+
+        cur = state.current_song
+        is_paused = bool(state.manual_paused or (vc and vc.is_paused()))
+        color = 0xFFA726 if is_paused else 0x2196F3
+        status_label = tr.t("dc_card_paused") if is_paused else tr.t("dc_card_playing")
+        source_label = tr.t("dc_source_user") if cur.get("is_user") else tr.t("dc_source_auto")
+
+        embed = discord.Embed(
+            title=cur.get("name") or "—",
+            color=color,
+        )
+        embed.set_author(name=f"{status_label}  ·  {source_label}")
+
+        dur = int(cur.get("duration") or 0)
+        pos = state.elapsed_seconds
+        dur_str = f"`{_format_mmss(pos)} / {_format_mmss(dur)}`" if dur > 0 else f"`{_format_mmss(pos)}`"
+        vol_pct = int(round(self.config.volume * 100))
+        mode_txt = tr.t("shuffle" if self.config.autoplay_mode == "shuffle" else "sequential")
+        auto_txt = f"{mode_txt}" if self.config.autoplay_enabled else tr.t("follow_mode_0")
+        if state.loop_mode in ("track", "queue"):
+            auto_txt = f"{auto_txt} · {tr.t(f'dc_btn_loop_{state.loop_mode}')}"
+
+        embed.add_field(name=tr.t("dc_field_duration"), value=dur_str, inline=True)
+        embed.add_field(name=tr.t("dc_field_volume"), value=f"`{vol_pct}%`", inline=True)
+        embed.add_field(name=tr.t("dc_field_mode"), value=auto_txt, inline=True)
+
+        user_q = state.queue.user_queue
+        if user_q:
+            lines = [f"`{i}.` {get_track_name_from_file(p)}" for i, p in enumerate(user_q[:3], 1)]
+            if len(user_q) > 3:
+                lines.append(tr.t("and_more").format(len(user_q) - 3))
+            embed.add_field(
+                name=tr.t("dc_field_next").format(len(user_q)),
+                value="\n".join(lines),
+                inline=False,
+            )
+
+        if vc and vc.channel:
+            embed.set_footer(text=tr.t("dc_footer_channel").format(vc.channel.name))
+        return embed
+
+    def _build_player_view(self, guild_id: int) -> PlayerControlView:
+        state = self._state(guild_id)
+        guild = self.bot.get_guild(guild_id) if self.bot else None
+        vc = guild.voice_client if guild else None
+        is_paused = bool(state.manual_paused or (vc and vc.is_paused()))
+        return PlayerControlView(
+            self,
+            guild_id,
+            is_paused=is_paused,
+            loop_mode=state.loop_mode,
+        )
+
+    def set_loop_mode(
+        self,
+        guild_id: int,
+        mode: Optional[str] = None,
+        *,
+        update_discord_card: bool = True,
+    ) -> str:
+        state = self._state(guild_id)
+        state.loop_mode = mode if mode in LOOP_MODES else next_loop_mode(state.loop_mode)
+        self.loop_mode_changed_signal.emit(state.loop_mode)
+        self.log(self.tr.t(f"loop_changed_{state.loop_mode}"))
+        self.emit_queue_state(guild_id)
+        if update_discord_card and self.bot and self.loop and self.loop.is_running():
+            guild = self.bot.get_guild(guild_id)
+            if guild:
+                asyncio.run_coroutine_threadsafe(self._update_existing_np_message(guild), self.loop)
+        return state.loop_mode
+
+    def _apply_pending_session(self, guild_id: int) -> None:
+        if not self.config.restore_session:
+            self._pending_session = None
+            clear_playback_session()
+            return
+        sess = self._pending_session
+        if not sess:
+            return
+        saved_gid = sess.get("guild_id")
+        if saved_gid and int(saved_gid) != int(guild_id):
+            return
+        self._pending_session = None
+        clear_playback_session()
+
+        state = self._state(guild_id)
+        saved_loop = str(sess.get("loop_mode") or "off")
+        if saved_loop in LOOP_MODES:
+            state.loop_mode = saved_loop
+            self.loop_mode_changed_signal.emit(saved_loop)
+
+        raw_queue = sess.get("user_queue")
+        valid_q = [p for p in (raw_queue if isinstance(raw_queue, list) else []) if isinstance(p, str) and os.path.isfile(p)]
+        for p in valid_q:
+            state.queue.add_user_track(p)
+
+        cur_path = str(sess.get("current_path") or "").strip()
+        pos = max(0, int(sess.get("position") or 0))
+        is_user = bool(sess.get("is_user", True))
+        if cur_path and os.path.isfile(cur_path):
+            state.restored_resume = {
+                "path": cur_path,
+                "position": pos,
+                "is_user": is_user,
+            }
+            self.log(
+                self.tr.t("session_restored_log").format(
+                    get_track_name_from_file(cur_path), len(state.queue.user_queue)
+                )
+            )
+        elif valid_q:
+            self.log(self.tr.t("session_restored_log").format("—", len(state.queue.user_queue)))
+        self.emit_queue_state(guild_id)
+
+    def save_session_state(self) -> None:
+        if self._session_saved_on_shutdown:
+            return
+        self._session_saved_on_shutdown = True
+        if not self.config.restore_session:
+            clear_playback_session()
+            return
+        gid = self._resolve_active_guild_id()
+        if not gid:
+            clear_playback_session()
+            return
+        state = self.guild_states.get(gid)
+        if not state:
+            clear_playback_session()
+            return
+        cur = state.current_song
+        cur_path = str((cur or {}).get("path") or "")
+        pos = int(state.elapsed_seconds) if cur_path else 0
+        user_q = [p for p in state.queue.user_queue if isinstance(p, str) and os.path.isfile(p)]
+        if not cur_path and not user_q and state.loop_mode == "off":
+            clear_playback_session()
+            return
+        save_playback_session(
+            {
+                "guild_id": int(gid),
+                "current_path": cur_path if os.path.isfile(cur_path) else "",
+                "position": pos,
+                "is_user": bool((cur or {}).get("is_user", True)),
+                "user_queue": user_q,
+                "loop_mode": state.loop_mode,
+            }
+        )
+
     async def _announce_now_playing(self, ctx, guild: discord.Guild, display_name: str) -> None:
-        """Обновляет одно сообщение 'Сейчас играет' вместо спама в текстовый чат."""
+        """Обновляет одну интерактивную карточку 'Сейчас играет' вместо спама в текстовый чат."""
         state = self._state(guild.id)
-        text = self.tr.t("now_playing_discord").format(display_name)
+        embed = self._build_player_embed(guild.id)
+        view = self._build_player_view(guild.id)
+
+        target_channel = getattr(ctx, "channel", None) or self._resolve_text_channel(guild, state)
+
+        if (
+            state.now_playing_message_id
+            and state.now_playing_channel_id
+            and (target_channel is None or state.now_playing_channel_id == target_channel.id)
+        ):
+            ch = guild.get_channel(state.now_playing_channel_id) or target_channel
+            if ch and hasattr(ch, "get_partial_message"):
+                try:
+                    await ch.get_partial_message(state.now_playing_message_id).edit(
+                        content=None, embed=embed, view=view
+                    )
+                    if isinstance(ctx, InteractionReplyContext) and not ctx.responded:
+                        try:
+                            await ctx.send(
+                                self.tr.t("track_play_now").format(display_name), ephemeral=True
+                            )
+                        except Exception:
+                            pass
+                    return
+                except Exception:
+                    state.now_playing_message_id = None
 
         if isinstance(ctx, InteractionReplyContext) and not ctx.responded:
             try:
-                sent = await ctx.send(text)
+                sent = await ctx.send(embed=embed, view=view)
                 if sent and getattr(sent, "id", None) and getattr(sent, "channel", None):
                     state.now_playing_message_id = sent.id
                     state.now_playing_channel_id = sent.channel.id
@@ -597,24 +944,11 @@ class DiscordBotThread(QThread):
             except Exception:
                 pass
 
-        target_channel = getattr(ctx, "channel", None) or self._resolve_text_channel(guild, state)
         if not target_channel or not hasattr(target_channel, "send"):
             return
 
-        if (
-            state.now_playing_message_id
-            and state.now_playing_channel_id == target_channel.id
-            and hasattr(target_channel, "get_partial_message")
-        ):
-            try:
-                partial = target_channel.get_partial_message(state.now_playing_message_id)
-                await partial.edit(content=text)
-                return
-            except Exception:
-                state.now_playing_message_id = None
-
         try:
-            sent = await target_channel.send(text)
+            sent = await target_channel.send(embed=embed, view=view)
             if sent and getattr(sent, "id", None):
                 state.now_playing_message_id = sent.id
                 state.now_playing_channel_id = target_channel.id
@@ -676,6 +1010,7 @@ class DiscordBotThread(QThread):
             state.text_channel_id = text_channel.id
             state.last_active_voice_channel_id = voice_channel.id
             self.current_guild_id = guild.id
+            self._apply_pending_session(guild.id)
 
             humans = [m for m in voice_channel.members if not m.bot]
             action = self.config.empty_channel_action
@@ -713,21 +1048,32 @@ class DiscordBotThread(QThread):
 
             if not is_reconnect and not _is_voice_active(vc):
                 ctx = HeadlessContext(self.bot, guild, text_channel, voice_channel)
-                if self.config.autoplay_enabled and not state.manual_paused:
+                sp = (self.config.startup_song_path or "").strip()
+                has_startup = bool(not state.startup_song_played and sp and os.path.isfile(sp))
+                if (
+                    self.config.autoplay_enabled
+                    or state.restored_resume
+                    or state.queue.has_user_tracks()
+                    or has_startup
+                ) and not state.manual_paused:
                     await self._start_next_or_autoplay(ctx, guild.id, allow_startup_song=True)
             return True
         except Exception as err:
             self.log(self.tr.t("failed_connect_channel").format(str(err)), is_error=True)
             return False
 
-    async def _update_existing_np_message(self, guild: discord.Guild, content: str) -> None:
+    async def _update_existing_np_message(self, guild: discord.Guild, status_override: str = "") -> None:
         state = self._state(guild.id)
         if not state.now_playing_message_id or not state.now_playing_channel_id:
             return
         ch = guild.get_channel(state.now_playing_channel_id)
         if ch and hasattr(ch, "get_partial_message"):
             try:
-                await ch.get_partial_message(state.now_playing_message_id).edit(content=content)
+                embed = self._build_player_embed(guild.id, status_override=status_override)
+                view = None if status_override in ("sleeping", "stopped") else self._build_player_view(guild.id)
+                await ch.get_partial_message(state.now_playing_message_id).edit(
+                    content=None, embed=embed, view=view
+                )
             except Exception:
                 pass
 
@@ -760,7 +1106,7 @@ class DiscordBotThread(QThread):
                 except Exception:
                     pass
 
-            asyncio.create_task(self._update_existing_np_message(guild, self.tr.t("sleeping_status")))
+            asyncio.create_task(self._update_existing_np_message(guild, "sleeping"))
 
     async def _wake_from_sleep(self, guild: discord.Guild, target_channel: discord.VoiceChannel, member: discord.Member) -> None:
         state = self._state(guild.id)
@@ -884,13 +1230,18 @@ class DiscordBotThread(QThread):
         if _is_voice_active(vc):
             if playnext:
                 state.queue.add_user_track_next(file_path)
-                await ctx.send(self.tr.t("track_added_next").format(display_name))
+                msg = self.tr.t("track_added_next").format(display_name)
                 self.log(self.tr.t("track_added_next_log").format(display_name))
             else:
                 state.queue.add_user_track(file_path)
-                await ctx.send(self.tr.t("track_added").format(display_name))
+                msg = self.tr.t("track_added").format(display_name)
                 self.log(self.tr.t("track_added_queue_log").format(display_name))
+            if isinstance(ctx, InteractionReplyContext):
+                await ctx.send(msg, ephemeral=True)
+            else:
+                await ctx.send(msg)
             self.emit_queue_state(guild.id)
+            asyncio.create_task(self._update_existing_np_message(guild))
         else:
             await self.play_audio(ctx, file_path, is_user=True)
 
@@ -898,6 +1249,20 @@ class DiscordBotThread(QThread):
         self, ctx, guild_id: int, *, allow_startup_song: bool = False
     ) -> None:
         state = self._state(guild_id)
+        if state.restored_resume:
+            res = state.restored_resume
+            state.restored_resume = None
+            res_path = str(res.get("path") or "")
+            if res_path and os.path.isfile(res_path):
+                await self.play_audio(
+                    ctx,
+                    res_path,
+                    is_user=bool(res.get("is_user", True)),
+                    start_seconds=max(0, int(res.get("position") or 0)),
+                    allow_startup_song=False,
+                )
+                return
+
         next_file, next_is_user = state.queue.get_next_track()
         if next_file:
             await self.play_audio(
@@ -916,6 +1281,11 @@ class DiscordBotThread(QThread):
                 self.now_playing.emit(self.tr.t("stopped"), "", 0)
                 self.emit_queue_state(guild_id)
         else:
+            sp = (self.config.startup_song_path or "").strip()
+            if allow_startup_song and not state.startup_song_played and sp and os.path.isfile(sp):
+                state.startup_song_played = True
+                await self.play_audio(ctx, sp, is_user=True, allow_startup_song=False)
+                return
             self.log(self.tr.t("playback_finished"))
             self.now_playing.emit(self.tr.t("stopped"), "", 0)
             self.emit_queue_state(guild_id)
@@ -958,6 +1328,24 @@ class DiscordBotThread(QThread):
             return
 
         ctx = self._make_headless_ctx(guild, vc.channel)
+        finished_path = str((interrupted_song or {}).get("path") or "")
+        finished_is_user = bool((interrupted_song or {}).get("is_user", True))
+
+        if state.loop_mode == "track" and finished_path and os.path.isfile(finished_path):
+            await self.play_audio(
+                ctx,
+                finished_path,
+                is_user=finished_is_user,
+                allow_startup_song=False,
+                record_previous=False,
+            )
+            return
+
+        if finished_path:
+            state.push_history(finished_path)
+            if state.loop_mode == "queue" and (finished_is_user or state.queue.has_user_tracks()):
+                state.queue.add_user_track(finished_path)
+
         await self._start_next_or_autoplay(ctx, guild_id, allow_startup_song=False)
 
     async def play_audio(
@@ -968,6 +1356,7 @@ class DiscordBotThread(QThread):
         force_play: bool = False,
         start_seconds: int = 0,
         allow_startup_song: bool = True,
+        record_previous: bool = True,
     ) -> None:
         guild: discord.Guild = ctx.guild
         guild_id = guild.id
@@ -993,8 +1382,12 @@ class DiscordBotThread(QThread):
                 return
 
             if force_play and vc and (vc.is_playing() or vc.is_paused()):
+                prev_cur = (state.current_song or {}).get("path")
+                if record_previous and prev_cur and prev_cur != file_path:
+                    state.push_history(prev_cur)
                 state.play_generation += 1
-                state.manual_paused = False
+                if start_seconds == 0:
+                    state.manual_paused = False
                 vc.stop()
 
             if not os.path.isfile(file_path):
@@ -1021,7 +1414,7 @@ class DiscordBotThread(QThread):
             if (
                 allow_startup_song
                 and not state.startup_song_played
-                and joined_fresh
+                and (joined_fresh or not state.current_song)
                 and sp
                 and os.path.isfile(sp)
                 and not force_play
@@ -1065,6 +1458,7 @@ class DiscordBotThread(QThread):
 
                 self.played_history.setdefault(guild_id, []).append(file_path)
                 self.current_guild_id = guild_id
+                state.restored_resume = None
                 state.queue.current_is_user = is_user
                 state.current_song = {
                     "path": file_path,
@@ -1099,27 +1493,120 @@ class DiscordBotThread(QThread):
                     if auto_song:
                         asyncio.create_task(self.play_audio(ctx, auto_song, is_user=False))
 
-    async def skip_track(self, ctx) -> None:
+    async def skip_track(self, ctx, *, silent: bool = False) -> None:
         guild = ctx.guild
         guild_id = guild.id
         state = self._state(guild_id)
         vc = guild.voice_client
 
         if vc and (vc.is_playing() or vc.is_paused()):
-            current_name = (state.current_song or {}).get("name", "unknown track")
+            prev_song = state.current_song or {}
+            current_name = prev_song.get("name", "unknown track")
+            prev_path = prev_song.get("path", "")
+            prev_is_user = bool(prev_song.get("is_user", True))
+            if prev_path:
+                state.push_history(prev_path)
+                if state.loop_mode == "queue" and (prev_is_user or state.queue.has_user_tracks()):
+                    state.queue.add_user_track(prev_path)
             state.play_generation += 1
             state.manual_paused = False
             state.current_song = None
             vc.stop()
             self.pause_state_signal.emit(False)
             self.log(self.tr.t("skipping_log").format(current_name))
-            await ctx.send(self.tr.t("skipping").format(current_name))
+            if not silent:
+                if isinstance(ctx, InteractionReplyContext):
+                    await ctx.send(self.tr.t("skipping").format(current_name), ephemeral=True)
+                elif not state.now_playing_message_id:
+                    await ctx.send(self.tr.t("skipping").format(current_name))
             head_ctx = self._make_headless_ctx(guild, vc.channel)
             await self._start_next_or_autoplay(head_ctx, guild_id, allow_startup_song=False)
         else:
-            await ctx.send(self.tr.t("nothing_playing"))
+            if isinstance(ctx, InteractionReplyContext):
+                await ctx.send(self.tr.t("nothing_playing"), ephemeral=True)
+            elif not silent:
+                await ctx.send(self.tr.t("nothing_playing"))
 
-    async def stop_playback(self, ctx) -> None:
+    async def prev_track(self, ctx, *, silent: bool = False) -> None:
+        guild = ctx.guild
+        guild_id = guild.id
+        state = self._state(guild_id)
+        vc = guild.voice_client
+
+        prev_path = state.pop_previous()
+        if not prev_path:
+            if state.current_song and vc and (vc.is_playing() or vc.is_paused()) and state.elapsed_seconds > 3:
+                await self.seek_track(ctx, 0, silent=silent)
+                return
+            if isinstance(ctx, InteractionReplyContext):
+                await ctx.send(self.tr.t("prev_no_history"), ephemeral=True)
+            elif not silent:
+                await ctx.send(self.tr.t("prev_no_history"))
+            else:
+                self.log(self.tr.t("prev_no_history"))
+            return
+
+        cur_song = state.current_song
+        if cur_song and cur_song.get("path") and os.path.isfile(cur_song["path"]):
+            if cur_song["path"] != prev_path:
+                state.queue.add_user_track_next(cur_song["path"])
+        state.current_song = None
+
+        display_name = get_track_name_from_file(prev_path)
+        self.log(self.tr.t("prev_playing_log").format(display_name))
+        head_ctx = self._make_headless_ctx(guild, vc.channel if vc else None) if silent else ctx
+        await self.play_audio(
+            head_ctx,
+            prev_path,
+            is_user=True,
+            force_play=True,
+            allow_startup_song=False,
+            record_previous=False,
+        )
+
+    async def seek_track(self, ctx, seconds: int, *, silent: bool = False) -> None:
+        guild = ctx.guild
+        guild_id = guild.id
+        state = self._state(guild_id)
+        vc = guild.voice_client
+        cur = state.current_song
+
+        if not cur or not vc or not (vc.is_playing() or vc.is_paused()):
+            if isinstance(ctx, InteractionReplyContext):
+                await ctx.send(self.tr.t("nothing_playing"), ephemeral=True)
+            elif not silent:
+                await ctx.send(self.tr.t("nothing_playing"))
+            return
+
+        dur = int(cur.get("duration") or 0)
+        target_sec = max(0, int(seconds))
+        if dur > 1 and target_sec >= dur:
+            target_sec = dur - 1
+
+        was_paused = bool(state.manual_paused or vc.is_paused())
+        file_path = cur["path"]
+        is_user = bool(cur.get("is_user", True))
+        state.manual_paused = was_paused
+
+        head_ctx = self._make_headless_ctx(guild, vc.channel)
+        await self.play_audio(
+            head_ctx,
+            file_path,
+            is_user=is_user,
+            force_play=True,
+            start_seconds=target_sec,
+            allow_startup_song=False,
+            record_previous=False,
+        )
+        time_str = _format_mmss(target_sec)
+        self.log(self.tr.t("seek_done_log").format(time_str))
+        if not silent:
+            if isinstance(ctx, InteractionReplyContext):
+                await ctx.send(self.tr.t("seek_done").format(time_str), ephemeral=True)
+            elif not state.now_playing_message_id:
+                await ctx.send(self.tr.t("seek_done").format(time_str))
+
+    async def stop_playback(self, ctx, *, silent: bool = False) -> None:
         guild = ctx.guild
         guild_id = guild.id
         state = self._state(guild_id)
@@ -1135,6 +1622,8 @@ class DiscordBotThread(QThread):
             state.sleeping_channel_id = None
             state.last_active_voice_channel_id = None
             state.current_song = None
+            state.restored_resume = None
+            clear_playback_session()
             self.pause_state_signal.emit(False)
             self.update_progress_signal.emit(0, 0)
 
@@ -1147,15 +1636,18 @@ class DiscordBotThread(QThread):
             self.now_playing.emit(self.tr.t("stopped"), "", 0)
             self.emit_queue_state(guild_id)
             self.log(self.tr.t("stopped_and_cleared_log"))
-            await ctx.send(self.tr.t("stopped_and_cleared"))
+            asyncio.create_task(self._update_existing_np_message(guild, "stopped"))
+            if not silent:
+                if isinstance(ctx, InteractionReplyContext):
+                    await ctx.send(self.tr.t("stopped_and_cleared"), ephemeral=True)
+                elif not state.now_playing_message_id:
+                    await ctx.send(self.tr.t("stopped_and_cleared"))
 
-    async def show_queue(self, ctx) -> None:
-        guild_id = ctx.guild.id
+    def _format_queue_text(self, guild_id: int) -> str:
         state = self._state(guild_id)
         queue_info = state.queue.get_queue_info()
         if queue_info["user"] == 0 and queue_info["auto"] == 0 and not state.current_song:
-            await ctx.send(self.tr.t("queue_empty"))
-            return
+            return self.tr.t("queue_empty")
 
         response = self.tr.t("queue_header") + "\n"
         current = state.current_song
@@ -1178,7 +1670,14 @@ class DiscordBotThread(QThread):
                 response += f"{i}. {get_track_name_from_file(track)}\n"
             if queue_info["auto"] > 10:
                 response += self.tr.t("and_more").format(queue_info["auto"] - 10) + "\n"
-        await ctx.send(_truncate_discord_message(response))
+        return response
+
+    async def show_queue(self, ctx) -> None:
+        response = self._format_queue_text(ctx.guild.id)
+        if isinstance(ctx, InteractionReplyContext):
+            await ctx.send(_truncate_discord_message(response), ephemeral=True)
+        else:
+            await ctx.send(_truncate_discord_message(response))
 
     async def clear_queue(self, ctx) -> None:
         guild_id = ctx.guild.id
@@ -1190,7 +1689,12 @@ class DiscordBotThread(QThread):
             return
         state.queue.clear_all()
         self.emit_queue_state(guild_id)
-        await ctx.send(self.tr.t("queue_cleared").format(user_count))
+        asyncio.create_task(self._update_existing_np_message(ctx.guild))
+        msg = self.tr.t("queue_cleared").format(user_count)
+        if isinstance(ctx, InteractionReplyContext):
+            await ctx.send(msg, ephemeral=True)
+        else:
+            await ctx.send(msg)
         self.log(self.tr.t("queue_cleared_log").format(user_count))
 
     async def delete_file_from_disk(self, file_path: str, ctx=None) -> bool:
@@ -1488,7 +1992,10 @@ class DiscordBotThread(QThread):
 {tr.t('cmd_play_random')} ({o} !p)
 {tr.t('cmd_play_search')} ({o} !p {tr.t('help_plus_query')})
 {tr.t('cmd_playnext')} ({o} !pn, !next)
+{tr.t('cmd_prev')} ({o} !back, !b)
 {tr.t('cmd_skip')} ({o} !s, !n)
+{tr.t('cmd_seek')} ({o} !sk)
+{tr.t('cmd_loop')} ({o} !repeat, !lp)
 {tr.t('cmd_stop')} ({o} !st, !leave)
 {tr.t('cmd_pause')} ({o} !pa)
 {tr.t('cmd_resume')} ({o} !res, !r)
@@ -1561,6 +2068,13 @@ class DiscordBotThread(QThread):
             self.emit_queue_state()
 
             if is_first_ready:
+                target_gid = (
+                    int(self.config.default_guild_id)
+                    if self.config.default_guild_id
+                    else (self.bot.guilds[0].id if len(self.bot.guilds) == 1 else None)
+                )
+                if target_gid:
+                    self._apply_pending_session(target_gid)
                 if self.config.auto_connect_enabled:
                     self.log(self.tr.t("auto_connect_enabled"))
                     await self.auto_connect_to_channel(is_reconnect=False)
@@ -1825,6 +2339,38 @@ class DiscordBotThread(QThread):
                 return
             await self.skip_track(ctx)
 
+        @self.bot.command(name="prev", aliases=["back", "b", "previous"])
+        @commands.guild_only()
+        async def prev_cmd(ctx):
+            if not await check_user_roles(ctx, self.config.control_role_id, self.config.admin_role_id, check_admin=False):
+                await ctx.send(self.tr.t("no_permission"))
+                return
+            await self.prev_track(ctx)
+
+        @self.bot.command(name="seek", aliases=["sk"])
+        @commands.guild_only()
+        async def seek_cmd(ctx, *, timestamp: str = ""):
+            if not await check_user_roles(ctx, self.config.control_role_id, self.config.admin_role_id, check_admin=False):
+                await ctx.send(self.tr.t("no_permission"))
+                return
+            sec = parse_seek_seconds(timestamp)
+            if sec is None:
+                await ctx.send(self.tr.t("seek_invalid"))
+                return
+            await self.seek_track(ctx, sec)
+
+        @self.bot.command(name="loop", aliases=["repeat", "lp"])
+        @commands.guild_only()
+        async def loop_cmd(ctx, mode: Optional[str] = None):
+            if not await check_user_roles(ctx, self.config.control_role_id, self.config.admin_role_id, check_admin=False):
+                await ctx.send(self.tr.t("no_permission"))
+                return
+            arg = (mode or "").strip().lower()
+            mapped = {"off": "off", "0": "off", "track": "track", "1": "track", "one": "track", "queue": "queue", "all": "queue"}.get(arg)
+            new_mode = self.set_loop_mode(ctx.guild.id, mapped)
+            if not self._state(ctx.guild.id).now_playing_message_id:
+                await ctx.send(self.tr.t(f"loop_changed_{new_mode}"))
+
         @self.bot.command(name="stop", aliases=["st", "leave", "dc"])
         @commands.guild_only()
         async def stop(ctx):
@@ -2079,7 +2625,7 @@ class DiscordBotThread(QThread):
             if not check_interaction_roles(interaction, cfg.control_role_id, cfg.admin_role_id, check_admin=False):
                 await interaction.response.send_message(tr.t("no_permission"), ephemeral=True)
                 return
-            await interaction.response.defer()
+            await interaction.response.defer(ephemeral=True)
             await self.skip_track(InteractionReplyContext(interaction))
 
         @self.bot.tree.command(name="stop", description="Stop playback and leave voice / Остановить и выйти")
@@ -2088,7 +2634,7 @@ class DiscordBotThread(QThread):
             if not check_interaction_roles(interaction, None, cfg.admin_role_id, check_admin=True):
                 await interaction.response.send_message(tr.t("no_permission"), ephemeral=True)
                 return
-            await interaction.response.defer()
+            await interaction.response.defer(ephemeral=True)
             await self.stop_playback(InteractionReplyContext(interaction))
 
         @self.bot.tree.command(name="pause", description="Pause playback / Пауза")
@@ -2102,9 +2648,10 @@ class DiscordBotThread(QThread):
             if vc and vc.is_playing():
                 vc.pause()
                 state.manual_paused = True
-                await interaction.response.send_message(tr.t("paused_discord"))
+                await interaction.response.send_message(tr.t("paused_discord"), ephemeral=True)
                 self.log(tr.t("paused_log"))
                 self.pause_state_signal.emit(True)
+                asyncio.create_task(self._update_existing_np_message(interaction.guild))
             else:
                 await interaction.response.send_message(tr.t("nothing_playing"), ephemeral=True)
 
@@ -2121,9 +2668,10 @@ class DiscordBotThread(QThread):
                 state.manual_paused = False
                 state.idle_sleeping = False
                 state.sleep_mode = ""
-                await interaction.response.send_message(tr.t("resumed_discord"))
+                await interaction.response.send_message(tr.t("resumed_discord"), ephemeral=True)
                 self.log(tr.t("resumed_log"))
                 self.pause_state_signal.emit(False)
+                asyncio.create_task(self._update_existing_np_message(interaction.guild))
             else:
                 await interaction.response.send_message(tr.t("nothing_playing"), ephemeral=True)
 
@@ -2133,7 +2681,7 @@ class DiscordBotThread(QThread):
             if not check_interaction_roles(interaction, cfg.control_role_id, cfg.admin_role_id, check_admin=False):
                 await interaction.response.send_message(tr.t("no_permission"), ephemeral=True)
                 return
-            await interaction.response.defer()
+            await interaction.response.defer(ephemeral=True)
             await self.show_queue(InteractionReplyContext(interaction))
 
         @self.bot.tree.command(name="current", description="Show current track / Сейчас играет")
@@ -2163,7 +2711,7 @@ class DiscordBotThread(QThread):
             if not check_interaction_roles(interaction, cfg.control_role_id, cfg.admin_role_id, check_admin=False):
                 await interaction.response.send_message(tr.t("no_permission"), ephemeral=True)
                 return
-            await interaction.response.defer()
+            await interaction.response.defer(ephemeral=True)
             await self.clear_queue(InteractionReplyContext(interaction))
 
         @self.bot.tree.command(name="volume", description="Show or set volume / Громкость (0-100)")
@@ -2263,6 +2811,47 @@ class DiscordBotThread(QThread):
                 _truncate_discord_message(self._build_help_text()), ephemeral=True
             )
 
+        @self.bot.tree.command(name="prev", description="Previous track / Предыдущий трек")
+        @app_commands.guild_only()
+        async def slash_prev(interaction: discord.Interaction):
+            if not check_interaction_roles(interaction, cfg.control_role_id, cfg.admin_role_id, check_admin=False):
+                await interaction.response.send_message(tr.t("no_permission"), ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            await self.prev_track(InteractionReplyContext(interaction))
+
+        @self.bot.tree.command(name="seek", description="Seek position (e.g. 1:30 or 90) / Перемотка по времени")
+        @app_commands.describe(time="Timestamp like 1:30 or seconds like 90")
+        @app_commands.guild_only()
+        async def slash_seek(interaction: discord.Interaction, time: str):
+            if not check_interaction_roles(interaction, cfg.control_role_id, cfg.admin_role_id, check_admin=False):
+                await interaction.response.send_message(tr.t("no_permission"), ephemeral=True)
+                return
+            sec = parse_seek_seconds(time)
+            if sec is None:
+                await interaction.response.send_message(tr.t("seek_invalid"), ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            await self.seek_track(InteractionReplyContext(interaction), sec)
+
+        @self.bot.tree.command(name="loop", description="Cycle or set loop mode / Режим повтора (off, track, queue)")
+        @app_commands.describe(mode="off / track / queue (omit to cycle)")
+        @app_commands.choices(
+            mode=[
+                app_commands.Choice(name="Off / Выкл", value="off"),
+                app_commands.Choice(name="Single Track / Один трек", value="track"),
+                app_commands.Choice(name="Queue / Очередь", value="queue"),
+            ]
+        )
+        @app_commands.guild_only()
+        async def slash_loop(interaction: discord.Interaction, mode: Optional[app_commands.Choice[str]] = None):
+            if not check_interaction_roles(interaction, cfg.control_role_id, cfg.admin_role_id, check_admin=False):
+                await interaction.response.send_message(tr.t("no_permission"), ephemeral=True)
+                return
+            chosen = mode.value if mode is not None else None
+            new_mode = self.set_loop_mode(interaction.guild.id, chosen)
+            await interaction.response.send_message(tr.t(f"loop_changed_{new_mode}"), ephemeral=True)
+
     # ─────────────────────────────────────────────────────────────
     #  Слоты управления из GUI и Web UI
     # ─────────────────────────────────────────────────────────────
@@ -2327,6 +2916,7 @@ class DiscordBotThread(QThread):
                     state.manual_paused = True
                     self.pause_state_signal.emit(True)
                     self.log(self.tr.t("pause_from_gui"))
+                    asyncio.create_task(self._update_existing_np_message(guild))
                 else:
                     self.log(self.tr.t("nothing_playing_log"))
             except Exception as err:
@@ -2354,6 +2944,7 @@ class DiscordBotThread(QThread):
                     state.sleep_mode = ""
                     self.pause_state_signal.emit(False)
                     self.log(self.tr.t("resumed_from_gui"))
+                    asyncio.create_task(self._update_existing_np_message(guild))
                 else:
                     self.log(self.tr.t("not_paused"))
             except Exception as err:
@@ -2379,6 +2970,47 @@ class DiscordBotThread(QThread):
                 self.log(self.tr.t("error_skipping").format(str(err)), is_error=True)
 
         asyncio.run_coroutine_threadsafe(_skip(), self.loop)
+
+    def on_prev(self) -> None:
+        if not self.bot or not self.loop or not self.loop.is_running():
+            self.log(self.tr.t("bot_not_active"))
+            return
+
+        async def _prev():
+            try:
+                guild, vc_ch = self._resolve_guild_and_voice_for_remote()
+                if not guild:
+                    self.log(self.tr.t("guild_not_found"))
+                    return
+                ctx = self._make_headless_ctx(guild, vc_ch)
+                await self.prev_track(ctx, silent=True)
+            except Exception as err:
+                self.log(self.tr.t("playback_error_log").format(str(err)), is_error=True)
+
+        asyncio.run_coroutine_threadsafe(_prev(), self.loop)
+
+    def on_seek(self, seconds: int) -> None:
+        if not self.bot or not self.loop or not self.loop.is_running() or not self.current_guild_id:
+            return
+
+        async def _seek():
+            try:
+                guild = self.bot.get_guild(self.current_guild_id)
+                if not guild:
+                    return
+                vc = guild.voice_client
+                ctx = self._make_headless_ctx(guild, vc.channel if vc else None)
+                await self.seek_track(ctx, seconds, silent=True)
+            except Exception as err:
+                self.log(self.tr.t("playback_error_log").format(str(err)), is_error=True)
+
+        asyncio.run_coroutine_threadsafe(_seek(), self.loop)
+
+    def on_cycle_loop(self) -> None:
+        gid = self._resolve_active_guild_id()
+        if not gid:
+            return
+        self.set_loop_mode(gid)
 
     def on_clear_queue(self) -> None:
         if not self.bot or not self.loop or not self.loop.is_running() or not self.current_guild_id:
@@ -2677,6 +3309,7 @@ class DiscordBotThread(QThread):
             self.status_changed.emit(False)
 
         async def shutdown_bot():
+            self.save_session_state()
             for t in (self._watchdog_task, self._library_watch_task, self._progress_task):
                 if t is not None:
                     t.cancel()
@@ -2721,6 +3354,7 @@ class DiscordBotThread(QThread):
 
     def stop(self) -> None:
         """Неблокирующая команда остановки для потока бота (без time.sleep в UI-потоке)."""
+        self.save_session_state()
         self.log(self.tr.t("stopping_bot"))
         self.is_running = False
         for st in self.guild_states.values():
