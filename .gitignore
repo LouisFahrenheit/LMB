@@ -1,4 +1,6 @@
 bot_settings.json
+playback_session.json
+playback_session.json.tmp
 local_music_bot.log
 
 # Python cache, build artifacts, and environments
