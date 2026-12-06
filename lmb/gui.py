@@ -141,7 +141,14 @@ def _status_dot_pixmap(color_hex: str, diameter: int = 9) -> QPixmap:
 
 
 class StyledComboBox(QComboBox):
-    """QComboBox с чётким векторным шевроном вместо артефактов CSS-стрелки Qt."""
+    """QComboBox с чётким векторным шевроном вместо артефактов CSS-стрелки Qt и без скролла колесом."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
@@ -1044,7 +1051,7 @@ class MainWindow(QMainWindow):
     def check_autostart(self) -> None:
         if self.config.autostart:
             self.log_message(self.tr.t("autostart_enabled"))
-            if not self.config.token:
+            if self.config.discord_enabled and not self.config.token:
                 self.log_message(self.tr.t("autostart_failed").format(self.tr.t("enter_token")), is_error=True)
             elif not self.config.music_folder or not os.path.exists(self.config.music_folder):
                 self.log_message(self.tr.t("autostart_failed").format(self.tr.t("select_folder")), is_error=True)
@@ -1145,6 +1152,7 @@ class MainWindow(QMainWindow):
         self.restore_session_check.setText(self.tr.t("restore_session"))
         self.restore_session_check.setToolTip(self.tr.t("restore_session_tip"))
 
+        self.discord_enable_check.setText(self.tr.t("enable_discord"))
         self.enable_role_protection.setText(self.tr.t("enable_role_protection"))
         self.control_role_label.setText(self.tr.t("control_role"))
         self.admin_role_label.setText(self.tr.t("admin_role"))
@@ -1165,6 +1173,9 @@ class MainWindow(QMainWindow):
         self.web_enable_check.setText(self.tr.t("web_enable"))
         self.web_open_btn.setText(self.tr.t("web_open_btn"))
         self.web_port_label.setText(self.tr.t("web_port_lbl"))
+        self.web_pin_label.setText(self.tr.t("web_pin_lbl"))
+        self.web_pin_input.setPlaceholderText(self.tr.t("web_pin_ph"))
+        self.web_pin_input.setToolTip(self.tr.t("web_pin_tip"))
 
         self.autoplay_mode.blockSignals(True)
         self.autoplay_mode.clear()
@@ -1393,6 +1404,7 @@ class MainWindow(QMainWindow):
             """
         )
         self.cover_label.setPixmap(vector_pixmap("music_disc", 40, "#5c8ec4"))
+        self.cover_label.installEventFilter(self)
         now_playing_layout.addWidget(self.cover_label, 0, Qt.AlignmentFlag.AlignTop)
 
         track_info_layout = QVBoxLayout()
@@ -1416,6 +1428,7 @@ class MainWindow(QMainWindow):
             """
         )
         self.now_playing_label.setWordWrap(True)
+        self.now_playing_label.installEventFilter(self)
         track_info_layout.addWidget(self.now_playing_label)
         track_info_layout.addStretch(1)
 
@@ -2030,6 +2043,18 @@ class MainWindow(QMainWindow):
         self.web_enable_check.setStyleSheet(_cb_set)
         web_row.addWidget(self.web_enable_check)
         web_row.addStretch(1)
+        self.web_pin_label = QLabel(self.tr.t("web_pin_lbl"))
+        self.web_pin_label.setStyleSheet(_lbl_style)
+        web_row.addWidget(self.web_pin_label)
+        self.web_pin_input = QLineEdit(self.config.web_pin)
+        self.web_pin_input.setFixedSize(84, CONTROL_H)
+        self.web_pin_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.web_pin_input.setPlaceholderText(self.tr.t("web_pin_ph"))
+        self.web_pin_input.setToolTip(self.tr.t("web_pin_tip"))
+        self.web_pin_input.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        self.web_pin_input.textChanged.connect(self.on_setting_changed)
+        self.web_pin_input.setStyleSheet(_input_style)
+        web_row.addWidget(self.web_pin_input)
         self.web_port_label = QLabel(self.tr.t("web_port_lbl"))
         self.web_port_label.setStyleSheet(_lbl_style)
         web_row.addWidget(self.web_port_label)
@@ -2200,9 +2225,20 @@ class MainWindow(QMainWindow):
         # --- 3) Группа: Discord: токен, роли, каналы и поведение ---
         self.settings_group_discord = QGroupBox(self.tr.t("settings_cat_discord"))
         self.settings_group_discord.setStyleSheet(_group_style)
-        lay_disc = QVBoxLayout()
+        lay_disc_outer = QVBoxLayout()
+        lay_disc_outer.setSpacing(6)
+        lay_disc_outer.setContentsMargins(2, 1, 2, 1)
+
+        self.discord_enable_check = StyledCheckBox(self.tr.t("enable_discord"))
+        self.discord_enable_check.setChecked(self.config.discord_enabled)
+        self.discord_enable_check.stateChanged.connect(self._on_discord_enable_toggled)
+        self.discord_enable_check.setStyleSheet(_cb_set)
+        lay_disc_outer.addWidget(self.discord_enable_check)
+
+        self.discord_body_widget = QWidget()
+        lay_disc = QVBoxLayout(self.discord_body_widget)
         lay_disc.setSpacing(5)
-        lay_disc.setContentsMargins(2, 1, 2, 1)
+        lay_disc.setContentsMargins(0, 0, 0, 0)
 
         tok_row = QHBoxLayout()
         tok_row.setSpacing(8)
@@ -2435,7 +2471,9 @@ class MainWindow(QMainWindow):
         follow_row.addStretch()
         lay_disc.addLayout(follow_row)
 
-        self.settings_group_discord.setLayout(lay_disc)
+        lay_disc_outer.addWidget(self.discord_body_widget)
+        self.discord_body_widget.setEnabled(self.config.discord_enabled)
+        self.settings_group_discord.setLayout(lay_disc_outer)
         scroll_layout.addWidget(self.settings_group_discord)
 
         scroll_layout.addStretch()
@@ -2590,18 +2628,104 @@ class MainWindow(QMainWindow):
 
         menu.exec(self.music_list.mapToGlobal(position))
 
+    def eventFilter(self, obj, event) -> bool:
+        if obj in (getattr(self, "now_playing_label", None), getattr(self, "cover_label", None)):
+            if event.type() == event.Type.MouseButtonRelease and self.current_track_path:
+                if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+                    self.show_now_playing_menu(event.globalPosition().toPoint())
+                    return True
+        return super().eventFilter(obj, event)
+
+    def show_now_playing_menu(self, global_pos) -> None:
+        found_path = self.current_track_path
+        if not found_path:
+            return
+        display_name = self.now_playing_label.text() or os.path.basename(found_path)
+        album_art = get_album_art(found_path) if (os.path.isfile(found_path) and self.config.show_album_art) else None
+
+        menu = QMenu()
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #343434;
+                color: #ececec;
+                border: 1px solid #525252;
+                border-radius: 6px;
+                padding: 5px;
+            }
+            QMenu::item { padding: 5px 20px; border: none; border-radius: 4px; }
+            QMenu::item:selected { background-color: #4a4a4a; }
+            QMenu::separator { height: 1px; background-color: #4c4c4c; margin: 5px 6px; }
+            """
+        )
+
+        if album_art and not album_art.isNull():
+            cover_widget = QWidget()
+            cover_layout = QHBoxLayout(cover_widget)
+            cover_layout.setContentsMargins(6, 6, 6, 6)
+            cover_layout.setSpacing(10)
+
+            cover_lbl = QLabel()
+            cover_lbl.setPixmap(_rounded_pixmap(album_art, 76, radius=7))
+            cover_lbl.setFixedSize(76, 76)
+            cover_layout.addWidget(cover_lbl)
+
+            text_lbl = QLabel(display_name)
+            text_lbl.setStyleSheet("color: #42A5F5; font-weight: 700; font-size: 13px;")
+            text_lbl.setWordWrap(True)
+            cover_layout.addWidget(text_lbl, 1)
+
+            cover_widget.setStyleSheet("QWidget { background-color: #2b2b2b; border-bottom: 1px solid #484848; }")
+            cover_action = QWidgetAction(menu)
+            cover_action.setDefaultWidget(cover_widget)
+            menu.addAction(cover_action)
+
+        if self.bot_thread and self.bot_thread.is_running:
+            restart_act = CustomAction(self.tr.t("restart_track"), self, icon_name="prev", icon_color="#81c784")
+            restart_act.triggered.connect(lambda: self._on_seek_requested(0.0))
+            menu.addAction(restart_act)
+
+            if os.path.isfile(found_path):
+                next_act = CustomAction(self.tr.t("add_next"), self, icon_name="play_next", icon_color="#64B5F6")
+                next_act.triggered.connect(
+                    lambda: self.bot_thread.add_track_next_from_gui.emit(found_path, display_name)
+                )
+                menu.addAction(next_act)
+
+                queue_act = CustomAction(self.tr.t("add_to_queue"), self, icon_name="plus", icon_color="#64B5F6")
+                queue_act.triggered.connect(
+                    lambda: self.bot_thread.add_track_from_gui.emit(found_path, display_name)
+                )
+                menu.addAction(queue_act)
+
+        if os.path.exists(found_path):
+            if menu.actions():
+                menu.addSeparator()
+            folder_act = CustomAction(self.tr.t("show_in_folder"), self, icon_name="folder")
+            folder_act.triggered.connect(lambda: self.show_in_folder(found_path))
+            menu.addAction(folder_act)
+
+            del_act = CustomAction(self.tr.t("delete_file"), self, icon_name="trash", icon_color="#ff7878")
+            del_act.triggered.connect(lambda: self.delete_file_from_disk(None, found_path, display_name))
+            menu.addAction(del_act)
+
+        if menu.actions():
+            menu.exec(global_pos)
+
     def show_in_folder(self, file_path: str) -> None:
         try:
             _reveal_file_in_explorer(file_path)
         except Exception as err:
             self.log_message(f"{self.tr.t('error')}: {str(err)}", is_error=True)
 
-    def delete_file_from_disk(self, item: QListWidgetItem, file_path: str) -> None:
+    def delete_file_from_disk(
+        self, item: Optional[QListWidgetItem], file_path: str, display_name: str = ""
+    ) -> None:
         if not file_path or not os.path.exists(file_path):
             QMessageBox.warning(self, self.tr.t("error"), self.tr.t("delete_file_not_found"))
             return
 
-        selected_display_name = item.text()
+        selected_display_name = display_name or (item.text() if item else os.path.basename(file_path))
         reply = QMessageBox.question(
             self,
             self.tr.t("delete_file"),
@@ -2913,6 +3037,9 @@ class MainWindow(QMainWindow):
             self.now_playing_label.setText(f"{prefix} {name}".strip())
 
         self.current_track_path = file_path
+        cur_shape = Qt.CursorShape.PointingHandCursor if file_path else Qt.CursorShape.ArrowCursor
+        self.now_playing_label.setCursor(cur_shape)
+        self.cover_label.setCursor(cur_shape)
         self.total_duration = max(0, int(duration))
         self.current_position = 0
         self.update_album_art(file_path)
@@ -3281,6 +3408,7 @@ class MainWindow(QMainWindow):
         prev_exclude = self.config.exclude_repeats
 
         self.config.token = self.token_input.text().strip()
+        self.config.discord_enabled = self.discord_enable_check.isChecked()
         self.config.music_folder = self.music_folder_display.text().strip()
         self.config.ffmpeg_path = self.ffmpeg_display.text().strip() or "ffmpeg"
         self.config.autoplay_enabled = self.autoplay_check.isChecked()
@@ -3320,6 +3448,7 @@ class MainWindow(QMainWindow):
 
         self.config.auto_connect_enabled = self.auto_connect_check.isChecked()
         self.config.web_enabled = self.web_enable_check.isChecked()
+        self.config.web_pin = self.web_pin_input.text().strip()
         try:
             self.config.web_port = max(1, min(65535, int(self.web_port_input.text().strip())))
         except ValueError:
@@ -3367,6 +3496,7 @@ class MainWindow(QMainWindow):
     def load_settings(self) -> None:
         loaded_from_disk = self.config.load_from_file()
         widgets_to_block = [
+            self.discord_enable_check,
             self.token_input,
             self.volume_slider,
             self.autoplay_check,
@@ -3386,6 +3516,7 @@ class MainWindow(QMainWindow):
             self.voice_channel_combo,
             self.text_channel_combo,
             self.web_enable_check,
+            self.web_pin_input,
             self.web_port_input,
             self.reconnect_check,
             self.reconnect_delay_input,
@@ -3398,6 +3529,8 @@ class MainWindow(QMainWindow):
         for w in widgets_to_block:
             w.blockSignals(True)
 
+        self.discord_enable_check.setChecked(self.config.discord_enabled)
+        self.discord_body_widget.setEnabled(self.config.discord_enabled)
         self.token_input.setText(self.config.token)
         self.music_folder_display.setText(self.config.music_folder)
         _ffmpeg = self.config.ffmpeg_path or "ffmpeg"
@@ -3428,6 +3561,7 @@ class MainWindow(QMainWindow):
         self.toggle_role_inputs()
 
         self.web_enable_check.setChecked(self.config.web_enabled)
+        self.web_pin_input.setText(self.config.web_pin)
         self.web_port_input.setText(str(self.config.web_port))
 
         self.reconnect_check.setChecked(self.config.reconnect_enabled)
@@ -3612,14 +3746,24 @@ class MainWindow(QMainWindow):
             self.spectrum_widget.set_active(False)
             self.reconnect_status_label.setText("")
 
+    def _on_discord_enable_toggled(self) -> None:
+        enabled = self.discord_enable_check.isChecked()
+        self.discord_body_widget.setEnabled(enabled)
+        if not enabled and not self.web_enable_check.isChecked():
+            self.web_enable_check.setChecked(True)
+        self.on_setting_changed()
+
     def start_bot(self) -> None:
-        if not self.token_input.text().strip():
+        discord_on = self.discord_enable_check.isChecked()
+        if discord_on and not self.token_input.text().strip():
             QMessageBox.warning(self, self.tr.t("error"), self.tr.t("enter_token"))
             return
         folder = self.music_folder_display.text().strip()
         if not folder or not os.path.isdir(folder):
             QMessageBox.warning(self, self.tr.t("error"), self.tr.t("select_folder"))
             return
+        if not discord_on and not self.web_enable_check.isChecked():
+            self.web_enable_check.setChecked(True)
 
         self._starting_bot = True
         self.bot_control_btn.setEnabled(False)
@@ -3984,7 +4128,12 @@ class MainWindow(QMainWindow):
             and not getattr(self, "_force_quit", False)
             and self.bot_thread
             and self.bot_thread.is_running
-            and (self.is_playing or self.is_paused or self._np_state in ("playing", "sleeping"))
+            and (
+                not self.config.discord_enabled
+                or self.is_playing
+                or self.is_paused
+                or self._np_state in ("playing", "sleeping")
+            )
         )
 
     def closeEvent(self, event) -> None:

@@ -172,3 +172,47 @@ def apply_taskbar_icon(hwnd: int, icons) -> None:
     except Exception:
         pass
 
+
+def reveal_file_in_explorer(file_path: str) -> None:
+    norm_path = os.path.abspath(os.path.normpath(file_path.replace("/", os.sep)))
+    if not os.path.exists(norm_path):
+        raise FileNotFoundError(norm_path)
+    if sys.platform == "win32":
+        if os.path.isdir(norm_path):
+            os.startfile(norm_path)
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            ole32 = ctypes.windll.ole32
+            shell32 = ctypes.windll.shell32
+            ole32.CoInitialize(None)
+
+            il_create = shell32.ILCreateFromPathW
+            il_create.argtypes = [wintypes.LPCWSTR]
+            il_create.restype = ctypes.c_void_p
+
+            il_free = shell32.ILFree
+            il_free.argtypes = [ctypes.c_void_p]
+            il_free.restype = None
+
+            sh_open = shell32.SHOpenFolderAndSelectItems
+            sh_open.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.DWORD]
+            sh_open.restype = ctypes.c_long
+
+            pidl = il_create(norm_path)
+            if pidl:
+                try:
+                    if sh_open(pidl, 0, None, 0) == 0:
+                        return
+                finally:
+                    il_free(pidl)
+        except Exception:
+            pass
+        subprocess.Popen(f'explorer.exe /select,"{norm_path}"')
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", norm_path])
+    else:
+        subprocess.Popen(["xdg-open", os.path.dirname(norm_path)])
+

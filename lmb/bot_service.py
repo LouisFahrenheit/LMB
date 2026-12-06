@@ -402,6 +402,7 @@ class DiscordBotThread(QThread):
         self._watchdog_task: Optional[asyncio.Task] = None
         self._library_watch_task: Optional[asyncio.Task] = None
         self._progress_task: Optional[asyncio.Task] = None
+        self._stop_event: Optional[asyncio.Event] = None
         self._pending_session: Optional[dict] = load_playback_session() if config.restore_session else None
         self._session_saved_on_shutdown: bool = False
 
@@ -572,6 +573,11 @@ class DiscordBotThread(QThread):
                     )
             else:
                 auto_random_live = True
+
+        for item in user_items:
+            item["rel"] = (self._files_by_path.get(item["path"]) or {}).get("relative", "")
+        for item in auto_items:
+            item["rel"] = (self._files_by_path.get(item["path"]) or {}).get("relative", "")
 
         return {
             "user_items": user_items,
@@ -2990,12 +2996,13 @@ class DiscordBotThread(QThread):
         asyncio.run_coroutine_threadsafe(_prev(), self.loop)
 
     def on_seek(self, seconds: int) -> None:
-        if not self.bot or not self.loop or not self.loop.is_running() or not self.current_guild_id:
+        gid = self._resolve_active_guild_id()
+        if not self.bot or not self.loop or not self.loop.is_running() or not gid:
             return
 
         async def _seek():
             try:
-                guild = self.bot.get_guild(self.current_guild_id)
+                guild = self.bot.get_guild(gid)
                 if not guild:
                     return
                 vc = guild.voice_client
@@ -3232,12 +3239,40 @@ class DiscordBotThread(QThread):
         return max_att > 0 and self._reconnect_attempt > max_att
 
     def run_bot(self) -> None:
-        if not self.config.token:
+        discord_on = bool(self.config.discord_enabled)
+        if discord_on and not self.config.token:
             self.log(self.tr.t("token_not_specified"), is_error=True)
             return
 
         async def start_bot():
             self._reconnect_attempt = 0
+            self._stop_event = asyncio.Event()
+
+            if not discord_on:
+                await self._web_server.start()
+                self._library_watch_task = asyncio.create_task(self._library_watch_loop())
+                if not self.sorted_music_files:
+                    try:
+                        files = await asyncio.to_thread(scan_music_folder_files, self.config)
+                    except Exception as err:
+                        self.log(self.tr.t("error_scanning_folder").format(str(err)), is_error=True)
+                        files = []
+                    self.apply_scanned_files(files)
+                    self.music_list_updated.emit(files)
+                    self.log(self.tr.t("found_files_log").format(len(files)))
+                else:
+                    self.log(self.tr.t("found_files_log").format(len(self.sorted_music_files)))
+
+                self.bot_name = self.tr.t("web_only_badge")
+                self.status_changed.emit(True)
+                self.bot_info_signal.emit(self.bot_name, self.config.autoplay_enabled)
+                self.log(self.tr.t("log_web_only_started"))
+                while self.is_running and not self._stop_event.is_set():
+                    await self._stop_event.wait()
+                await shutdown_bot()
+                self.status_changed.emit(False)
+                return
+
             if self.config.web_enabled:
                 await self._web_server.start()
 
@@ -3363,6 +3398,8 @@ class DiscordBotThread(QThread):
 
         if self.loop and self.loop.is_running():
             async def _graceful_shutdown():
+                if self._stop_event is not None:
+                    self._stop_event.set()
                 for t in (self._watchdog_task, self._library_watch_task, self._progress_task):
                     if t is not None:
                         t.cancel()

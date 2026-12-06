@@ -16,6 +16,7 @@ def resolve_config_path(filename: str = CONFIG_FILE) -> str:
 class BotConfig:
     def __init__(self):
         self.token = ""
+        self.discord_enabled = True
         self.ffmpeg_path = find_ffmpeg()
         self.music_folder = ""
         self.volume = 0.5
@@ -37,6 +38,7 @@ class BotConfig:
         self.admin_role_id = None
         self.web_enabled = False
         self.web_port = 8080
+        self.web_pin = ""
         self.reconnect_enabled = True
         self.reconnect_delay = 5
         self.reconnect_max = 0  # 0 = бесконечно
@@ -51,6 +53,7 @@ class BotConfig:
     def to_dict(self) -> dict:
         return {
             "token": self.token,
+            "discord_enabled": bool(self.discord_enabled),
             "ffmpeg_path": self.ffmpeg_path,
             "music_folder": self.music_folder.replace("\\", "/") if self.music_folder else "",
             "volume": max(0.0, min(1.0, float(self.volume))),
@@ -71,6 +74,7 @@ class BotConfig:
             "admin_role_id": self.admin_role_id,
             "web_enabled": bool(self.web_enabled),
             "web_port": int(self.web_port),
+            "web_pin": str(self.web_pin or "").strip(),
             "reconnect_enabled": bool(self.reconnect_enabled),
             "reconnect_delay": max(1, int(self.reconnect_delay)),
             "reconnect_max": max(0, int(self.reconnect_max)),
@@ -123,6 +127,7 @@ class BotConfig:
             with open(source, "r", encoding="utf-8") as f:
                 data = json.load(f)
             self.token = data.get("token", "")
+            self.discord_enabled = bool(data.get("discord_enabled", True))
             self.ffmpeg_path = data.get("ffmpeg_path", "ffmpeg")
             self.music_folder = data.get("music_folder", "")
             self.volume = max(0.0, min(1.0, float(data.get("volume", 0.5))))
@@ -145,6 +150,7 @@ class BotConfig:
             self.admin_role_id = data.get("admin_role_id", None)
             self.web_enabled = bool(data.get("web_enabled", False))
             self.web_port = int(data.get("web_port", 8080))
+            self.web_pin = str(data.get("web_pin", "")).strip()
             self.reconnect_enabled = bool(data.get("reconnect_enabled", True))
             self.reconnect_delay = max(1, int(data.get("reconnect_delay", 5)))
             self.reconnect_max = max(0, int(data.get("reconnect_max", 0)))

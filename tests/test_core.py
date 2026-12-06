@@ -314,6 +314,26 @@ class CoreLogicTests(unittest.TestCase):
             self.assertTrue(win.music_list.item(0).isHidden())
             self.assertFalse(win.music_list.item(1).isHidden())
 
+            # Скролл колесом мыши по комбобоксу настроек игнорируется и не меняет индекс
+            from PyQt6.QtCore import QPoint, QPointF
+            from PyQt6.QtGui import QWheelEvent
+
+            combo = win.empty_ch_action_combo
+            initial_idx = combo.currentIndex()
+            wheel_ev = QWheelEvent(
+                QPointF(5.0, 5.0),
+                QPointF(5.0, 5.0),
+                QPoint(0, 120),
+                QPoint(0, 120),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+            combo.wheelEvent(wheel_ev)
+            self.assertFalse(wheel_ev.isAccepted())
+            self.assertEqual(combo.currentIndex(), initial_idx)
+
             # Проверка вкладки «Очередь» (5 вкладок, рендер очереди при активном боте)
             self.assertEqual(win.tabs.count(), 5)
             fake_bt = MagicMock()
@@ -528,70 +548,178 @@ class SleepStateMachineTests(unittest.IsolatedAsyncioTestCase):
             s.bind(("127.0.0.1", 0))
             free_port = s.getsockname()[1]
 
-        cfg = BotConfig()
-        cfg.web_enabled = True
-        cfg.web_port = free_port
-        tr = Translator("ru")
-        sample = [
-            {"path": "valid.mp3", "name": "valid.mp3", "relative": "valid.mp3", "display_name": "Valid Track", "duration": 215}
-        ]
-        bt = DiscordBotThread(cfg, tr, initial_files=sample)
-        bt.is_running = True
-        bt.bot_name = "LMB"
-        bt.current_guild_id = 1
-        bt.log("Тестовое событие")
-        bt.on_queue_item_action = MagicMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            real_audio = os.path.join(tmp, "valid.mp3")
+            with open(real_audio, "wb") as fh:
+                fh.write(b"ID3_FAKE_AUDIO_BYTES_0123456789")
 
-        await bt._web_server.start()
-        try:
-            base = f"http://127.0.0.1:{free_port}"
-            async with ClientSession() as session:
-                async with session.get(f"{base}/") as resp:
-                    self.assertEqual(resp.status, 200)
-                    html = await resp.text()
-                    self.assertIn("paneQueue", html)
+            cfg = BotConfig()
+            cfg.web_enabled = True
+            cfg.web_port = free_port
+            tr = Translator("ru")
+            sample = [
+                {
+                    "path": real_audio,
+                    "name": "valid.mp3",
+                    "relative": "valid.mp3",
+                    "display_name": "Valid Track",
+                    "duration": 215,
+                }
+            ]
+            bt = DiscordBotThread(cfg, tr, initial_files=sample)
+            bt.is_running = True
+            bt.bot_name = "LMB"
+            bt.current_guild_id = 1
+            bt.log("Тестовое событие")
+            bt.on_queue_item_action = MagicMock()
 
-                async with session.get(f"{base}/api/status") as resp:
-                    self.assertEqual(resp.status, 200)
-                    st_data = await resp.json()
-                    self.assertEqual(st_data["bot_name"], "LMB")
-                    self.assertIn("queue_snapshot", st_data)
-                    self.assertTrue(any("Тестовое событие" in ln for ln in st_data["logs"]))
+            await bt._web_server.start()
+            try:
+                base = f"http://127.0.0.1:{free_port}"
+                async with ClientSession() as session:
+                    async with session.get(f"{base}/") as resp:
+                        self.assertEqual(resp.status, 200)
+                        html = await resp.text()
+                        self.assertIn("paneQueue", html)
+                        self.assertIn("localAudio", html)
+                        self.assertIn("mobNav", html)
+                        self.assertIn("ctxMenu", html)
+                        self.assertIn("audioModeSeg", html)
+                        self.assertNotIn("row-acts", html)
 
-                async with session.get(f"{base}/api/tracks") as resp:
-                    tracks = await resp.json()
-                    self.assertEqual(len(tracks), 1)
-                    self.assertEqual(tracks[0]["dur"], 215)
+                    async with session.get(f"{base}/api/status") as resp:
+                        self.assertEqual(resp.status, 200)
+                        st_data = await resp.json()
+                        self.assertEqual(st_data["bot_name"], "LMB")
+                        self.assertIn("queue_snapshot", st_data)
+                        self.assertTrue(st_data["permissions"]["is_local"])
+                        self.assertTrue(st_data["permissions"]["can_open_folder"])
+                        self.assertTrue(st_data["permissions"]["can_admin"])
+                        self.assertTrue(any("Тестовое событие" in ln for ln in st_data["logs"]))
 
-                # Произвольный путь вне фонотеки обязан отклоняться
-                async with session.post(
-                    f"{base}/api/action",
-                    json={"action": "queue_item", "op": "play_now", "source": "user", "index": 0, "path": "C:/evil.mp3"},
-                ) as resp:
-                    self.assertEqual(resp.status, 200)
-                bt.on_queue_item_action.assert_not_called()
+                    # Через прокси/удалённый запрос can_open_folder обязан быть False и open_folder -> 403
+                    async with session.get(
+                        f"{base}/api/status", headers={"X-Forwarded-For": "203.0.113.10"}
+                    ) as resp:
+                        remote_st = await resp.json()
+                        self.assertFalse(remote_st["permissions"]["can_open_folder"])
+                    async with session.post(
+                        f"{base}/api/action",
+                        headers={"X-Forwarded-For": "203.0.113.10"},
+                        json={"action": "open_folder", "rel": "valid.mp3"},
+                    ) as resp:
+                        self.assertEqual(resp.status, 403)
 
-                # Валидный трек из фонотеки проходит
-                async with session.post(
-                    f"{base}/api/action",
-                    json={"action": "queue_item", "op": "move_next", "source": "temp_playlist", "index": 0, "path": "valid.mp3"},
-                ) as resp:
-                    self.assertEqual(resp.status, 200)
-                bt.on_queue_item_action.assert_called_once_with("move_next", "temp_playlist", 0, "valid.mp3")
+                    # Проверка Web PIN для внешних клиентов (блокировка, вход, лимит попыток)
+                    cfg.web_pin = "4815"
+                    rm_hdr = {"X-Forwarded-For": "198.51.100.25"}
+                    async with session.get(f"{base}/api/status", headers=rm_hdr) as resp:
+                        locked_st = await resp.json()
+                        self.assertTrue(locked_st["permissions"]["pin_required"])
+                        self.assertFalse(locked_st["permissions"]["pin_unlocked"])
+                        self.assertFalse(locked_st["permissions"]["can_control"])
+                        self.assertFalse(locked_st["permissions"]["can_admin"])
 
-                # Переключение loop через /api/action и проверка в /api/status
-                async with session.post(f"{base}/api/action", json={"action": "loop"}) as resp:
-                    self.assertEqual(resp.status, 200)
-                async with session.get(f"{base}/api/status") as resp:
-                    st_after = await resp.json()
-                    self.assertEqual(st_after["loop_mode"], "track")
+                    async with session.post(
+                        f"{base}/api/action", headers=rm_hdr, json={"action": "loop"}
+                    ) as resp:
+                        self.assertEqual(resp.status, 403)
 
-                # WebSocket спектра отдаёт валидный JSON-массив
-                async with session.ws_connect(f"{base}/ws/spectrum") as ws:
-                    parsed = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
-                    self.assertIsInstance(parsed, list)
-        finally:
-            await bt._web_server.stop()
+                    async with session.post(
+                        f"{base}/api/auth", headers=rm_hdr, json={"pin": "0000"}
+                    ) as resp:
+                        self.assertEqual(resp.status, 401)
+
+                    async with session.post(
+                        f"{base}/api/auth", headers=rm_hdr, json={"pin": "4815"}
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                        auth_data = await resp.json()
+                        token = auth_data["token"]
+                        self.assertTrue(token)
+
+                    unlocked_hdr = {**rm_hdr, "X-Web-Auth": token}
+                    async with session.get(f"{base}/api/status", headers=unlocked_hdr) as resp:
+                        un_st = await resp.json()
+                        self.assertTrue(un_st["permissions"]["pin_unlocked"])
+                        self.assertTrue(un_st["permissions"]["can_control"])
+                        self.assertTrue(un_st["permissions"]["can_admin"])
+                        self.assertFalse(un_st["permissions"]["can_open_folder"])
+
+                    brute_hdr = {"X-Forwarded-For": "198.51.100.99"}
+                    for _ in range(5):
+                        async with session.post(
+                            f"{base}/api/auth", headers=brute_hdr, json={"pin": "1111"}
+                        ) as resp:
+                            self.assertEqual(resp.status, 401)
+                    async with session.post(
+                        f"{base}/api/auth", headers=brute_hdr, json={"pin": "4815"}
+                    ) as resp:
+                        self.assertEqual(resp.status, 429)
+                    cfg.web_pin = ""
+
+                    # Стриминг текущего трека бота (?current=1) для режима Синхронно
+                    async with session.get(f"{base}/api/stream?current=1") as resp:
+                        self.assertEqual(resp.status, 404)
+                    bt._state(1).current_song = {"path": real_audio, "name": "Valid Track", "duration": 215}
+                    async with session.get(
+                        f"{base}/api/stream?current=1", headers={"Range": "bytes=0-3"}
+                    ) as resp:
+                        self.assertEqual(resp.status, 206)
+                        self.assertEqual(await resp.read(), b"ID3_")
+
+                    async with session.get(f"{base}/api/tracks") as resp:
+                        tracks = await resp.json()
+                        self.assertEqual(len(tracks), 1)
+                        self.assertEqual(tracks[0]["dur"], 215)
+
+                    # HTTP Range-стриминг аудио для браузерного плеера и телефона
+                    async with session.get(
+                        f"{base}/api/stream?rel=valid.mp3",
+                        headers={"Range": "bytes=0-3"},
+                    ) as resp:
+                        self.assertEqual(resp.status, 206)
+                        chunk = await resp.read()
+                        self.assertEqual(chunk, b"ID3_")
+
+                    # Стриминг и удаление произвольного пути вне фонотеки отклоняются
+                    async with session.get(f"{base}/api/stream?path=C:/evil.mp3") as resp:
+                        self.assertEqual(resp.status, 404)
+                    async with session.post(
+                        f"{base}/api/action",
+                        json={"action": "delete_file", "path": "C:/evil.mp3"},
+                    ) as resp:
+                        self.assertEqual(resp.status, 404)
+
+                    # Произвольный путь вне фонотеки обязан отклоняться
+                    async with session.post(
+                        f"{base}/api/action",
+                        json={"action": "queue_item", "op": "play_now", "source": "user", "index": 0, "path": "C:/evil.mp3"},
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                    bt.on_queue_item_action.assert_not_called()
+
+                    # Валидный трек из фонотеки проходит
+                    async with session.post(
+                        f"{base}/api/action",
+                        json={"action": "queue_item", "op": "move_next", "source": "temp_playlist", "index": 0, "path": real_audio},
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                    bt.on_queue_item_action.assert_called_once_with("move_next", "temp_playlist", 0, real_audio)
+
+                    # Переключение loop через /api/action и проверка в /api/status
+                    async with session.post(f"{base}/api/action", json={"action": "loop"}) as resp:
+                        self.assertEqual(resp.status, 200)
+                    async with session.get(f"{base}/api/status") as resp:
+                        st_after = await resp.json()
+                        self.assertEqual(st_after["loop_mode"], "track")
+
+                    # WebSocket спектра отдаёт валидный JSON-массив
+                    async with session.ws_connect(f"{base}/ws/spectrum") as ws:
+                        parsed = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                        self.assertIsInstance(parsed, list)
+            finally:
+                await bt._web_server.stop()
 
     async def test_discord_player_card_and_silent_skip(self):
         from lmb.bot_service import DiscordBotThread
@@ -773,6 +901,49 @@ class SleepStateMachineTests(unittest.IsolatedAsyncioTestCase):
             bt.play_audio.assert_awaited_once()
             self.assertEqual(bt.play_audio.await_args.args[1], intro)
             self.assertTrue(bt._state(123).startup_song_played)
+
+    async def test_web_only_mode_runs_without_discord_token(self):
+        import socket
+        from aiohttp import ClientSession
+        from lmb.bot_service import DiscordBotThread
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            free_port = sock.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            song = os.path.join(tmp, "track.mp3")
+            with open(song, "wb") as fh:
+                fh.write(b"ID3_DATA")
+
+            cfg = BotConfig()
+            cfg.discord_enabled = False
+            cfg.token = ""
+            cfg.music_folder = tmp
+            cfg.web_port = free_port
+
+            bt = DiscordBotThread(cfg, Translator("ru"))
+            bt.start()
+            try:
+                base = f"http://127.0.0.1:{free_port}"
+                st_json = None
+                async with ClientSession() as session:
+                    for _ in range(30):
+                        try:
+                            async with session.get(f"{base}/api/status") as resp:
+                                if resp.status == 200:
+                                    st_json = await resp.json()
+                                    break
+                        except Exception:
+                            await asyncio.sleep(0.05)
+                self.assertIsNotNone(st_json)
+                self.assertTrue(st_json["running"])
+                self.assertFalse(st_json["discord_enabled"])
+                self.assertEqual(st_json["track_count"], 1)
+            finally:
+                bt.stop()
+                bt.wait(3000)
+            self.assertFalse(bt.isRunning())
 
 
 if __name__ == "__main__":
