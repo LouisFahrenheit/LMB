@@ -25,6 +25,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -1131,6 +1132,7 @@ class MainWindow(QMainWindow):
         self.ffmpeg_label.setText(self.tr.t("ffmpeg"))
         self.ffmpeg_display.set_tooltip_hint(self.tr.t("ffmpeg_open_tooltip"))
         self.wallpaper_path_display.set_tooltip_hint(self.tr.t("wallpaper_open_tooltip"))
+        self.web_wallpaper_path_display.set_tooltip_hint(self.tr.t("web_wallpaper_open_tooltip"))
         self.ffmpeg_browse_btn.setText(self.tr.t("browse"))
         self.ffmpeg_auto_btn.setText(self.tr.t("ffmpeg_auto_btn"))
         self.autoplay_check.setText(self.tr.t("enable_autoplay"))
@@ -1142,6 +1144,9 @@ class MainWindow(QMainWindow):
         self.wallpaper_enable_check.setText(self.tr.t("enable_wallpaper"))
         self.wallpaper_file_label.setText(self.tr.t("wallpaper_file"))
         self.wallpaper_browse_btn.setText(self.tr.t("browse"))
+        self.web_wallpaper_enable_check.setText(self.tr.t("enable_web_wallpaper"))
+        self.web_wallpaper_file_label.setText(self.tr.t("web_wallpaper_file"))
+        self.web_wallpaper_browse_btn.setText(self.tr.t("browse"))
         self.startup_song_label.setText(self.tr.t("startup_song_label"))
         self.startup_song_browse_btn.setText(self.tr.t("browse"))
         self.startup_song_path_display.set_tooltip_hint(self.tr.t("startup_song_open_tooltip"))
@@ -1734,9 +1739,12 @@ class MainWindow(QMainWindow):
         music_layout.addLayout(search_layout)
 
         self.music_wallpaper_widget = MusicWallpaperWidget()
-        self.music_list = QListWidget(self.music_wallpaper_widget)
+        self.music_list = QueueListWidget(self.music_wallpaper_widget)
         self.music_list.setUniformItemSizes(True)
+        self.music_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.music_list.itemDoubleClicked.connect(self.play_selected)
+        self.music_list.itemSelectionChanged.connect(self._update_music_stats_label)
+        self.music_list.delete_pressed.connect(self.delete_selected_music_items)
         self.music_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.music_list.customContextMenuRequested.connect(self.show_context_menu)
         _mw_layout = QVBoxLayout(self.music_wallpaper_widget)
@@ -1815,6 +1823,7 @@ class MainWindow(QMainWindow):
         queue_layout.addLayout(queue_toolbar)
 
         self.queue_list = QueueListWidget()
+        self.queue_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.queue_list.setStyleSheet(
             """
             QListWidget {
@@ -2013,6 +2022,11 @@ class MainWindow(QMainWindow):
         self.wallpaper_enable_check.stateChanged.connect(lambda *_: self.update_music_wallpaper_appearance())
         self.wallpaper_enable_check.setStyleSheet(_cb_set)
         ui_chk_row.addWidget(self.wallpaper_enable_check)
+        self.web_wallpaper_enable_check = StyledCheckBox(self.tr.t("enable_web_wallpaper"))
+        self.web_wallpaper_enable_check.setChecked(self.config.web_wallpaper_enabled)
+        self.web_wallpaper_enable_check.stateChanged.connect(self.on_setting_changed)
+        self.web_wallpaper_enable_check.setStyleSheet(_cb_set)
+        ui_chk_row.addWidget(self.web_wallpaper_enable_check)
         ui_chk_row.addStretch(1)
         lay_ui.addLayout(ui_chk_row)
 
@@ -2069,6 +2083,25 @@ class MainWindow(QMainWindow):
         self.web_open_btn.clicked.connect(self.open_web_interface)
         web_row.addWidget(self.web_open_btn)
         lay_ui.addLayout(web_row)
+
+        web_wall_row = QHBoxLayout()
+        web_wall_row.setSpacing(8)
+        self.web_wallpaper_file_label = QLabel(self.tr.t("web_wallpaper_file"))
+        self.web_wallpaper_file_label.setStyleSheet(_lbl_style)
+        self.web_wallpaper_file_label.setFixedWidth(LABEL_COL_W)
+        self.web_wallpaper_file_label.setAlignment(_set_la)
+        web_wall_row.addWidget(self.web_wallpaper_file_label)
+        self.web_wallpaper_path_display = ClickablePathLabel()
+        self.web_wallpaper_path_display.setText(self.config.web_wallpaper_path or "")
+        self.web_wallpaper_path_display.clicked.connect(self.open_web_wallpaper_path_from_settings)
+        self.web_wallpaper_path_display.setStyleSheet(_path_lbl_style)
+        web_wall_row.addWidget(self.web_wallpaper_path_display, 1)
+        self.web_wallpaper_browse_btn = ModernButton(self.tr.t("browse"), icon_name="folder")
+        self.web_wallpaper_browse_btn.setFixedWidth(ACTION_BTN_W)
+        self.web_wallpaper_browse_btn.clicked.connect(self.browse_web_wallpaper)
+        web_wall_row.addWidget(self.web_wallpaper_browse_btn)
+        lay_ui.addLayout(web_wall_row)
+        self.web_wallpaper_path_display.set_tooltip_hint(self.tr.t("web_wallpaper_open_tooltip"))
 
         self.settings_group_ui.setLayout(lay_ui)
         scroll_layout.addWidget(self.settings_group_ui)
@@ -2556,14 +2589,36 @@ class MainWindow(QMainWindow):
                 return f["path"]
         return ""
 
+    def _selected_music_items(self) -> list[QListWidgetItem]:
+        selected = [it for it in self.music_list.selectedItems() if not it.isHidden()]
+        selected.sort(key=lambda it: self.music_list.row(it))
+        return selected
+
+    def _update_music_stats_label(self) -> None:
+        total = self.music_list.count()
+        raw_query = self.search_input.text().strip() if hasattr(self, "search_input") else ""
+        parts = [self.tr.t("total_files").format(total)]
+        if raw_query:
+            visible_count = sum(1 for i in range(total) if not self.music_list.item(i).isHidden())
+            parts.append(self.tr.t("found_files").format(visible_count))
+        sel_count = len(self._selected_music_items())
+        if sel_count > 1:
+            parts.append(self.tr.t("selected_count").format(sel_count))
+        self.music_stats.setText("  ·  ".join(parts))
+
     def show_context_menu(self, position) -> None:
         item = self.music_list.itemAt(position)
         if not item:
             return
 
-        selected_display_name = item.text()
-        found_path = self._item_track_path(item)
-        album_art = get_album_art(found_path) if (found_path and self.config.show_album_art) else None
+        if not item.isSelected():
+            self.music_list.clearSelection()
+            item.setSelected(True)
+            self.music_list.setCurrentItem(item)
+
+        selected_items = self._selected_music_items()
+        if not selected_items:
+            selected_items = [item]
 
         menu = QMenu()
         menu.setStyleSheet(
@@ -2580,6 +2635,35 @@ class MainWindow(QMainWindow):
             QMenu::separator { height: 1px; background-color: #4c4c4c; margin: 5px 6px; }
             """
         )
+
+        if len(selected_items) > 1:
+            n = len(selected_items)
+            add_to_queue_action = CustomAction(
+                self.tr.t("add_selected_to_queue").format(n), self, icon_name="plus", icon_color="#64B5F6"
+            )
+            add_to_queue_action.triggered.connect(lambda: self.play_selected_many(selected_items, mode="queue"))
+            menu.addAction(add_to_queue_action)
+
+            add_next_action = CustomAction(
+                self.tr.t("add_selected_next").format(n), self, icon_name="play_next", icon_color="#64B5F6"
+            )
+            add_next_action.triggered.connect(lambda: self.play_selected_many(selected_items, mode="next"))
+            menu.addAction(add_next_action)
+            menu.addSeparator()
+
+            delete_files_action = CustomAction(
+                self.tr.t("delete_selected_files").format(n), self, icon_name="trash", icon_color="#ff7878"
+            )
+            delete_files_action.triggered.connect(lambda: self.delete_files_from_disk(selected_items))
+            menu.addAction(delete_files_action)
+
+            menu.exec(self.music_list.mapToGlobal(position))
+            return
+
+        item = selected_items[0]
+        selected_display_name = item.text()
+        found_path = self._item_track_path(item)
+        album_art = get_album_art(found_path) if (found_path and self.config.show_album_art) else None
 
         if album_art and not album_art.isNull():
             cover_widget = QWidget()
@@ -2749,6 +2833,74 @@ class MainWindow(QMainWindow):
             except Exception as err:
                 QMessageBox.critical(self, self.tr.t("error"), self.tr.t("delete_error").format(str(err)))
                 self.log_message(self.tr.t("delete_error").format(str(err)), is_error=True)
+
+    def delete_files_from_disk(self, items: list[QListWidgetItem]) -> None:
+        targets: list[tuple[str, str]] = []
+        for it in items:
+            p = self._item_track_path(it)
+            if p and os.path.exists(p):
+                targets.append((p, it.text()))
+        if not targets:
+            QMessageBox.warning(self, self.tr.t("error"), self.tr.t("delete_file_not_found"))
+            return
+        if len(targets) == 1:
+            self.delete_file_from_disk(items[0], targets[0][0], targets[0][1])
+            return
+
+        reply = QMessageBox.question(
+            self,
+            self.tr.t("delete_file"),
+            self.tr.t("delete_confirm_multi_gui").format(len(targets)),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        if self.bot_thread and self.bot_thread.is_running and self.bot_thread.loop:
+            import asyncio
+
+            async def _delete_all():
+                for p, _name in targets:
+                    await self.bot_thread.delete_file_from_disk(p)
+
+            asyncio.run_coroutine_threadsafe(_delete_all(), self.bot_thread.loop)
+        else:
+            deleted = 0
+            for p, name in targets:
+                try:
+                    os.remove(p)
+                    deleted += 1
+                except Exception as err:
+                    self.log_message(self.tr.t("delete_error").format(f"{name}: {err}"), is_error=True)
+            if deleted:
+                self.log_message(self.tr.t("tracks_deleted_bulk").format(deleted))
+                self.refresh_music_list(force=False)
+
+    def delete_selected_music_items(self) -> None:
+        selected = self._selected_music_items()
+        if selected:
+            self.delete_files_from_disk(selected)
+
+    def play_selected_many(self, items: list[QListWidgetItem], mode: str = "queue") -> None:
+        if not self.bot_thread or not self.bot_thread.is_running:
+            QMessageBox.warning(self, self.tr.t("error"), self.tr.t("bot_not_running"))
+            return
+        tracks: list[tuple[str, str]] = []
+        for it in items:
+            found_path = self._item_track_path(it)
+            if found_path and os.path.isfile(found_path):
+                tracks.append((found_path, it.text()))
+        if not tracks:
+            QMessageBox.warning(self, self.tr.t("error"), self.tr.t("track_not_found"))
+            return
+        if len(tracks) == 1:
+            if mode == "next":
+                self.bot_thread.add_track_next_from_gui.emit(tracks[0][0], tracks[0][1])
+            else:
+                self.bot_thread.add_track_from_gui.emit(tracks[0][0], tracks[0][1])
+            return
+        self.bot_thread.bulk_tracks_from_gui.emit(mode, tracks)
 
     def play_selected(self, item: QListWidgetItem) -> None:
         if not self.bot_thread or not self.bot_thread.is_running:
@@ -3210,6 +3362,15 @@ class MainWindow(QMainWindow):
                 return
         QMessageBox.warning(self, self.tr.t("error"), self.tr.t("folder_not_found"))
 
+    def open_web_wallpaper_path_from_settings(self) -> None:
+        p = self.web_wallpaper_path_display.text().strip()
+        if p:
+            p_norm = os.path.normpath(p.replace("/", os.sep))
+            if os.path.isfile(p_norm):
+                self.show_in_folder(p_norm)
+                return
+        QMessageBox.warning(self, self.tr.t("error"), self.tr.t("folder_not_found"))
+
     def open_startup_song_path_from_settings(self) -> None:
         p = self.startup_song_path_display.text().strip()
         if p:
@@ -3374,6 +3535,23 @@ class MainWindow(QMainWindow):
             self.update_music_wallpaper_appearance()
             self.save_settings()
 
+    def browse_web_wallpaper(self) -> None:
+        start_dir = ""
+        p = self.web_wallpaper_path_display.text().strip()
+        if p and os.path.isfile(p):
+            start_dir = os.path.dirname(p)
+        elif p and os.path.isdir(p):
+            start_dir = p
+        file, _ = QFileDialog.getOpenFileName(
+            self,
+            self.tr.t("web_wallpaper_file"),
+            start_dir,
+            "Images (*.png *.jpg *.jpeg *.bmp *.webp *.gif *.tif *.tiff);;All files (*.*)",
+        )
+        if file:
+            self.web_wallpaper_path_display.setText(file.replace("\\", "/"))
+            self.save_settings()
+
     def _update_folder_status_from_cache(self) -> None:
         folder = self.music_folder_display.text().strip()
         base = "font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 8px;"
@@ -3421,6 +3599,8 @@ class MainWindow(QMainWindow):
         self.config.restore_session = self.restore_session_check.isChecked()
         self.config.wallpaper_enabled = self.wallpaper_enable_check.isChecked()
         self.config.wallpaper_path = self.wallpaper_path_display.text().strip()
+        self.config.web_wallpaper_enabled = self.web_wallpaper_enable_check.isChecked()
+        self.config.web_wallpaper_path = self.web_wallpaper_path_display.text().strip()
         self.config.startup_song_path = self.startup_song_path_display.text().strip()
         self.update_music_wallpaper_appearance()
 
@@ -3644,15 +3824,12 @@ class MainWindow(QMainWindow):
                 haystack = item.text().lower()
                 match = all(tok in haystack for tok in tokens)
             item.setHidden(not match)
+            if not match and item.isSelected():
+                item.setSelected(False)
             if match:
                 visible_count += 1
 
-        if tokens:
-            self.music_stats.setText(
-                self.tr.t("total_files").format(total) + "  ·  " + self.tr.t("found_files").format(visible_count)
-            )
-        else:
-            self.music_stats.setText(self.tr.t("total_files").format(total))
+        self._update_music_stats_label()
 
     def log_message(self, message: str, is_error: bool = False) -> None:
         try:
@@ -3805,7 +3982,19 @@ class MainWindow(QMainWindow):
     # ─────────────────────────────────────────────────────────────
     #  Вкладка «Очередь» (отображение и управление элементами)
     # ─────────────────────────────────────────────────────────────
+    def _selected_queue_payloads(self) -> list[dict]:
+        selected = sorted(self.queue_list.selectedItems(), key=lambda it: self.queue_list.row(it))
+        result: list[dict] = []
+        for item in selected:
+            data = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, dict) and data.get("path"):
+                result.append(data)
+        return result
+
     def _selected_queue_payload(self) -> Optional[dict]:
+        payloads = self._selected_queue_payloads()
+        if payloads:
+            return payloads[0]
         item = self.queue_list.currentItem()
         if not item:
             return None
@@ -3813,11 +4002,11 @@ class MainWindow(QMainWindow):
         return data if isinstance(data, dict) and data.get("path") else None
 
     def _on_queue_selection_changed(self) -> None:
-        payload = self._selected_queue_payload()
+        payloads = self._selected_queue_payloads()
         online = bool(self.bot_thread and self.bot_thread.is_running)
-        can_act = bool(online and payload)
+        can_act = bool(online and payloads)
         can_remove = bool(
-            can_act and payload.get("source") in ("user", "auto", "temp_playlist")
+            can_act and any(p.get("source") in ("user", "auto", "temp_playlist") for p in payloads)
         )
         self.queue_next_btn.setEnabled(can_act)
         self.queue_remove_btn.setEnabled(can_remove)
@@ -3886,8 +4075,8 @@ class MainWindow(QMainWindow):
                 """
             )
 
-        prev_payload = self._selected_queue_payload()
-        prev_key = (prev_payload.get("source"), prev_payload.get("path")) if prev_payload else None
+        prev_payloads = self._selected_queue_payloads()
+        prev_keys = {(p.get("source"), p.get("path")) for p in prev_payloads}
 
         self.queue_list.setUpdatesEnabled(False)
         self.queue_list.clear()
@@ -3939,13 +4128,17 @@ class MainWindow(QMainWindow):
                     it.setForeground(QBrush(QColor("#c4c4c4")))
                     self.queue_list.addItem(it)
 
-            if prev_key is not None:
+            if prev_keys:
+                first_row = None
                 for row in range(self.queue_list.count()):
                     it = self.queue_list.item(row)
                     d = it.data(Qt.ItemDataRole.UserRole)
-                    if isinstance(d, dict) and (d.get("source"), d.get("path")) == prev_key:
-                        self.queue_list.setCurrentRow(row)
-                        break
+                    if isinstance(d, dict) and (d.get("source"), d.get("path")) in prev_keys:
+                        it.setSelected(True)
+                        if first_row is None:
+                            first_row = row
+                if first_row is not None:
+                    self.queue_list.setCurrentRow(first_row)
 
         self.queue_list.setUpdatesEnabled(True)
         self._on_queue_selection_changed()
@@ -3967,12 +4160,24 @@ class MainWindow(QMainWindow):
         self._dispatch_queue_item_action("play_now")
 
     def move_selected_queue_item_next(self) -> None:
-        self._dispatch_queue_item_action("move_next")
+        if not self.bot_thread or not self.bot_thread.is_running:
+            return
+        payloads = self._selected_queue_payloads()
+        if len(payloads) > 1:
+            self.bot_thread.bulk_queue_action_signal.emit("move_next", payloads)
+        elif len(payloads) == 1:
+            self._dispatch_queue_item_action("move_next", payloads[0])
 
     def remove_selected_queue_item(self) -> None:
-        payload = self._selected_queue_payload()
-        if payload and payload.get("source") in ("user", "auto", "temp_playlist"):
-            self._dispatch_queue_item_action("remove", payload)
+        if not self.bot_thread or not self.bot_thread.is_running:
+            return
+        payloads = [
+            p for p in self._selected_queue_payloads() if p.get("source") in ("user", "auto", "temp_playlist")
+        ]
+        if len(payloads) > 1:
+            self.bot_thread.bulk_queue_action_signal.emit("remove", payloads)
+        elif len(payloads) == 1:
+            self._dispatch_queue_item_action("remove", payloads[0])
 
     def show_queue_context_menu(self, position) -> None:
         item = self.queue_list.itemAt(position)
@@ -3984,10 +4189,14 @@ class MainWindow(QMainWindow):
         if not self.bot_thread or not self.bot_thread.is_running:
             return
 
-        self.queue_list.setCurrentItem(item)
-        found_path = payload["path"]
-        display_name = payload.get("name") or os.path.basename(found_path)
-        album_art = get_album_art(found_path) if (found_path and self.config.show_album_art) else None
+        if not item.isSelected():
+            self.queue_list.clearSelection()
+            item.setSelected(True)
+            self.queue_list.setCurrentItem(item)
+
+        payloads = self._selected_queue_payloads()
+        if not payloads:
+            payloads = [payload]
 
         menu = QMenu()
         menu.setStyleSheet(
@@ -4004,6 +4213,37 @@ class MainWindow(QMainWindow):
             QMenu::separator { height: 1px; background-color: #4c4c4c; margin: 5px 6px; }
             """
         )
+
+        if len(payloads) > 1:
+            n = len(payloads)
+            move_next_act = CustomAction(
+                self.tr.t("queue_ctx_move_next_multi").format(n), self, icon_name="play_next", icon_color="#64B5F6"
+            )
+            move_next_act.triggered.connect(
+                lambda: self.bot_thread.bulk_queue_action_signal.emit("move_next", payloads)
+            )
+            menu.addAction(move_next_act)
+
+            removable = [p for p in payloads if p.get("source") in ("user", "auto", "temp_playlist")]
+            if removable:
+                remove_act = CustomAction(
+                    self.tr.t("queue_ctx_remove_multi").format(len(removable)),
+                    self,
+                    icon_name="x",
+                    icon_color="#ff7878",
+                )
+                remove_act.triggered.connect(
+                    lambda: self.bot_thread.bulk_queue_action_signal.emit("remove", removable)
+                )
+                menu.addAction(remove_act)
+
+            menu.exec(self.queue_list.mapToGlobal(position))
+            return
+
+        payload = payloads[0]
+        found_path = payload["path"]
+        display_name = payload.get("name") or os.path.basename(found_path)
+        album_art = get_album_art(found_path) if (found_path and self.config.show_album_art) else None
 
         if album_art and not album_art.isNull():
             cover_widget = QWidget()

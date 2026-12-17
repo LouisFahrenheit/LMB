@@ -33,6 +33,8 @@ class BotConfig:
         self.exclude_repeats = True
         self.wallpaper_enabled = False
         self.wallpaper_path = ""
+        self.web_wallpaper_enabled = False
+        self.web_wallpaper_path = ""
         self.role_control_enabled = False
         self.control_role_id = None
         self.admin_role_id = None
@@ -69,6 +71,8 @@ class BotConfig:
             "exclude_repeats": bool(self.exclude_repeats),
             "wallpaper_enabled": bool(self.wallpaper_enabled),
             "wallpaper_path": self.wallpaper_path.replace("\\", "/") if self.wallpaper_path else "",
+            "web_wallpaper_enabled": bool(self.web_wallpaper_enabled),
+            "web_wallpaper_path": self.web_wallpaper_path.replace("\\", "/") if self.web_wallpaper_path else "",
             "role_control_enabled": bool(self.role_control_enabled),
             "control_role_id": self.control_role_id,
             "admin_role_id": self.admin_role_id,
@@ -145,6 +149,8 @@ class BotConfig:
             self.exclude_repeats = bool(data.get("exclude_repeats", True))
             self.wallpaper_enabled = bool(data.get("wallpaper_enabled", False))
             self.wallpaper_path = data.get("wallpaper_path", "")
+            self.web_wallpaper_enabled = bool(data.get("web_wallpaper_enabled", False))
+            self.web_wallpaper_path = data.get("web_wallpaper_path", "")
             self.role_control_enabled = bool(data.get("role_control_enabled", False))
             self.control_role_id = data.get("control_role_id", None)
             self.admin_role_id = data.get("admin_role_id", None)

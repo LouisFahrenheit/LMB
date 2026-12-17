@@ -945,6 +945,129 @@ class SleepStateMachineTests(unittest.IsolatedAsyncioTestCase):
                 bt.wait(3000)
             self.assertFalse(bt.isRunning())
 
+    async def test_web_wallpaper_and_bulk_actions(self):
+        import socket
+        from aiohttp import ClientSession
+        from lmb.bot_service import DiscordBotThread
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            free_port = sock.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t1 = os.path.join(tmp, "a.mp3")
+            t2 = os.path.join(tmp, "b.mp3")
+            t3 = os.path.join(tmp, "c.mp3")
+            wp = os.path.join(tmp, "bg.png")
+            for p in (t1, t2, t3):
+                with open(p, "wb") as fh:
+                    fh.write(b"ID3_DATA")
+            with open(wp, "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\nBGDATA")
+
+            cfg = BotConfig()
+            cfg.music_folder = tmp
+            cfg.web_port = free_port
+            cfg.web_wallpaper_enabled = False
+            cfg.web_wallpaper_path = wp
+
+            cfg_file = os.path.join(tmp, "settings.json")
+            cfg.web_wallpaper_enabled = True
+            self.assertTrue(cfg.save_to_file(cfg_file))
+            reloaded = BotConfig()
+            self.assertTrue(reloaded.load_from_file(cfg_file))
+            self.assertTrue(reloaded.web_wallpaper_enabled)
+            self.assertEqual(reloaded.web_wallpaper_path, wp.replace("\\", "/"))
+            cfg.web_wallpaper_enabled = False
+
+            files = [
+                {"path": t1, "display_name": "Track A", "relative": "a.mp3", "duration": 100},
+                {"path": t2, "display_name": "Track B", "relative": "b.mp3", "duration": 120},
+                {"path": t3, "display_name": "Track C", "relative": "c.mp3", "duration": 140},
+            ]
+            bt = DiscordBotThread(cfg, Translator("ru"), initial_files=files)
+            bt.loop = asyncio.get_running_loop()
+            bt.bot = MagicMock()
+            bt.bot.guilds = []
+            bt.is_running = True
+            bt.current_guild_id = 1
+            st = bt._state(1)
+            st.queue.add_user_track(t1)
+            st.queue.add_user_track(t2)
+            st.queue.add_user_track(t3)
+
+            bt.on_bulk_tracks_from_gui = MagicMock()
+            bt.delete_file_from_disk = AsyncMock(return_value=True)
+
+            await bt._web_server.start()
+            try:
+                base = f"http://127.0.0.1:{free_port}"
+                async with ClientSession() as session:
+                    async with session.get(f"{base}/") as resp:
+                        html = await resp.text()
+                        self.assertIn("webBg", html)
+                        self.assertIn("musicBulkBar", html)
+                        self.assertIn("queueBulkBar", html)
+
+                    # Disabled web wallpaper -> empty token and 404
+                    async with session.get(f"{base}/api/status") as resp:
+                        st_off = await resp.json()
+                        self.assertEqual(st_off["wallpaper_token"], "")
+                    async with session.get(f"{base}/api/wallpaper") as resp:
+                        self.assertEqual(resp.status, 404)
+
+                    # Enabled web wallpaper -> non-empty token and 200 image bytes
+                    cfg.web_wallpaper_enabled = True
+                    async with session.get(f"{base}/api/status") as resp:
+                        st_on = await resp.json()
+                        self.assertTrue(st_on["wallpaper_token"])
+                    async with session.get(f"{base}/api/wallpaper") as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(await resp.read(), b"\x89PNG\r\n\x1a\nBGDATA")
+
+                    # bulk_tracks resolves valid tracks in order
+                    async with session.post(
+                        f"{base}/api/action",
+                        json={
+                            "action": "bulk_tracks",
+                            "mode": "next",
+                            "items": [{"rel": "a.mp3"}, {"rel": "c.mp3"}],
+                        },
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                    bt.on_bulk_tracks_from_gui.assert_called_once_with(
+                        "next", [(t1, "Track A"), (t3, "Track C")]
+                    )
+
+                    # bulk_queue_items removes indices 0 and 2 safely (leaving t2)
+                    async with session.post(
+                        f"{base}/api/action",
+                        json={
+                            "action": "bulk_queue_items",
+                            "op": "remove",
+                            "items": [
+                                {"source": "user", "index": 0, "path": t1},
+                                {"source": "user", "index": 2, "path": t3},
+                            ],
+                        },
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(list(st.queue.user_queue), [t2])
+
+                    # bulk_delete_files requires admin and skips non-whitelisted paths
+                    async with session.post(
+                        f"{base}/api/action",
+                        json={
+                            "action": "bulk_delete_files",
+                            "items": [{"rel": "a.mp3"}, {"path": "C:/evil.mp3"}, {"rel": "b.mp3"}],
+                        },
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                    self.assertEqual(bt.delete_file_from_disk.await_count, 2)
+            finally:
+                await bt._web_server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

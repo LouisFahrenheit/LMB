@@ -355,6 +355,7 @@ class DiscordBotThread(QThread):
     add_track_from_gui = pyqtSignal(str, str)
     add_track_next_from_gui = pyqtSignal(str, str)
     play_track_now_from_gui = pyqtSignal(str, str)
+    bulk_tracks_from_gui = pyqtSignal(str, list)
     pause_signal = pyqtSignal()
     resume_signal = pyqtSignal()
     skip_signal = pyqtSignal()
@@ -372,6 +373,7 @@ class DiscordBotThread(QThread):
     web_stop_requested = pyqtSignal()
     queue_updated = pyqtSignal(dict)
     queue_item_action_signal = pyqtSignal(str, str, int, str)
+    bulk_queue_action_signal = pyqtSignal(str, list)
 
     def __init__(self, config, translator, initial_files: Optional[list[dict]] = None):
         super().__init__()
@@ -410,6 +412,7 @@ class DiscordBotThread(QThread):
         self.add_track_from_gui.connect(self.on_add_track_from_gui)
         self.add_track_next_from_gui.connect(self.on_add_track_next_from_gui)
         self.play_track_now_from_gui.connect(self.on_play_track_now_from_gui)
+        self.bulk_tracks_from_gui.connect(self.on_bulk_tracks_from_gui)
         self.pause_signal.connect(self.on_pause)
         self.resume_signal.connect(self.on_resume)
         self.skip_signal.connect(self.on_skip)
@@ -419,6 +422,7 @@ class DiscordBotThread(QThread):
         self.clear_queue_signal.connect(self.on_clear_queue)
         self.stop_voice_signal.connect(self.on_stop_voice)
         self.queue_item_action_signal.connect(self.on_queue_item_action)
+        self.bulk_queue_action_signal.connect(self.on_bulk_queue_action)
 
     def _state(self, guild_id: int) -> GuildPlaybackState:
         st = self.guild_states.get(guild_id)
@@ -3121,6 +3125,58 @@ class DiscordBotThread(QThread):
     def on_play_track_now_from_gui(self, file_path: str, display_name: str) -> None:
         self._dispatch_gui_track(file_path, display_name, mode="now")
 
+    def on_bulk_tracks_from_gui(self, mode: str, tracks: list) -> None:
+        if not tracks:
+            return
+        if not self.bot or not self.loop or not self.loop.is_running():
+            self.log(self.tr.t("bot_not_active_track"))
+            return
+
+        valid_tracks = [(p, name) for p, name in tracks if p and os.path.isfile(p)]
+        if not valid_tracks:
+            return
+
+        async def _run():
+            try:
+                guild, target_vc = self._resolve_guild_and_voice_for_remote()
+                if not guild or not target_vc:
+                    self.log(self.tr.t("no_voice_connections"))
+                    return
+
+                self.current_guild_id = guild.id
+                state = self._state(guild.id)
+                vc = guild.voice_client
+                ctx = self._make_headless_ctx(guild, target_vc)
+
+                if _is_voice_active(vc):
+                    if mode == "next":
+                        for p, _name in reversed(valid_tracks):
+                            state.queue.add_user_track_next(p)
+                        self.log(self.tr.t("tracks_added_next_bulk").format(len(valid_tracks)))
+                    else:
+                        for p, _name in valid_tracks:
+                            state.queue.add_user_track(p)
+                        self.log(self.tr.t("tracks_added_queue_bulk").format(len(valid_tracks)))
+                    self.emit_queue_state(guild.id)
+                else:
+                    first_path, first_name = valid_tracks[0]
+                    rest = valid_tracks[1:]
+                    if mode == "next":
+                        for p, _name in reversed(rest):
+                            state.queue.add_user_track_next(p)
+                    else:
+                        for p, _name in rest:
+                            state.queue.add_user_track(p)
+                    self.log(self.tr.t("track_playing_gui").format(first_name, guild.name))
+                    if rest:
+                        key = "tracks_added_next_bulk" if mode == "next" else "tracks_added_queue_bulk"
+                        self.log(self.tr.t(key).format(len(rest)))
+                    await self.play_audio(ctx, first_path, is_user=True)
+            except Exception as err:
+                self.log(self.tr.t("error_adding_track").format(str(err)), is_error=True)
+
+        asyncio.run_coroutine_threadsafe(_run(), self.loop)
+
     def _pop_queue_occurrence(self, guild_id: int, source: str, index: int, file_path: str) -> None:
         state = self._state(guild_id)
         if source == "user":
@@ -3192,6 +3248,71 @@ class DiscordBotThread(QThread):
                         self.emit_queue_state(guild.id)
                     else:
                         await self.play_audio(ctx, file_path, is_user=True)
+            except Exception as err:
+                self.log(self.tr.t("error_adding_track").format(str(err)), is_error=True)
+
+        asyncio.run_coroutine_threadsafe(_act(), self.loop)
+
+    def on_bulk_queue_action(self, action: str, items: list) -> None:
+        if not items or action not in ("remove", "move_next"):
+            return
+        if not self.bot or not self.loop or not self.loop.is_running():
+            return
+
+        normalized = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            path = str(entry.get("path") or "")
+            if not path:
+                continue
+            src = str(entry.get("source") or "user")
+            try:
+                idx = int(entry.get("index") or 0)
+            except (TypeError, ValueError):
+                idx = 0
+            normalized.append((src, idx, path))
+        if not normalized:
+            return
+
+        async def _act():
+            try:
+                gid = self._resolve_active_guild_id()
+                if not gid:
+                    return
+
+                # Pop from highest index downward within each source so earlier indices stay valid.
+                by_pop_order = sorted(normalized, key=lambda x: (x[0], -x[1]))
+                for src, idx, path in by_pop_order:
+                    self._pop_queue_occurrence(gid, src, idx, path)
+
+                if action == "remove":
+                    self.emit_queue_state(gid)
+                    return
+
+                ordered_paths = [p for _s, _i, p in normalized]
+                guild, target_vc = self._resolve_guild_and_voice_for_remote()
+                if not guild or not target_vc:
+                    state = self._state(gid)
+                    for p in reversed(ordered_paths):
+                        state.queue.add_user_track_next(p)
+                    self.emit_queue_state(gid)
+                    return
+
+                self.current_guild_id = guild.id
+                state = self._state(guild.id)
+                vc = guild.voice_client
+                ctx = self._make_headless_ctx(guild, target_vc)
+                if _is_voice_active(vc):
+                    for p in reversed(ordered_paths):
+                        state.queue.add_user_track_next(p)
+                    self.log(self.tr.t("tracks_added_next_bulk").format(len(ordered_paths)))
+                    self.emit_queue_state(guild.id)
+                else:
+                    first_path = ordered_paths[0]
+                    for p in reversed(ordered_paths[1:]):
+                        state.queue.add_user_track_next(p)
+                    await self.play_audio(ctx, first_path, is_user=True)
             except Exception as err:
                 self.log(self.tr.t("error_adding_track").format(str(err)), is_error=True)
 

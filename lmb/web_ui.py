@@ -50,12 +50,22 @@ _WEB_HTML = r"""<!DOCTYPE html>
   }
   *{box-sizing:border-box;margin:0;padding:0}
   html,body{height:100%;background:var(--bg);color:var(--txt);font-family:'Segoe UI',system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
+  body.has-bg{background:#161616}
+  .web-bg{position:fixed;inset:0;z-index:0;background-size:cover;background-position:center;background-repeat:no-repeat;opacity:0;pointer-events:none;transition:opacity .25s ease}
+  body.has-bg .web-bg{opacity:.36}
+  body.has-bg .topbar,body.has-bg .card{background:rgba(36,36,36,.80);border-color:rgba(255,255,255,.11)}
+  body.has-bg .tab-pane{background:rgba(32,32,32,.80);border-color:rgba(255,255,255,.11)}
+  body.has-bg .tab-btn{background:rgba(46,46,46,.78);border-color:rgba(255,255,255,.10)}
+  body.has-bg .tab-btn.active{background:rgba(32,32,32,.88)}
+  body.has-bg .list-box,body.has-bg .logs-box{background:rgba(24,24,24,.72);border-color:rgba(255,255,255,.10)}
+  body.has-bg .sec-hdr{background:rgba(38,38,38,.78)}
+  body.has-bg .mini-bar,body.has-bg .mob-nav{background:rgba(34,34,34,.88);border-color:rgba(255,255,255,.12)}
   ::-webkit-scrollbar{width:8px;height:8px}
   ::-webkit-scrollbar-track{background:#2a2a2a;border-radius:4px}
   ::-webkit-scrollbar-thumb{background:#555;border-radius:4px}
   ::-webkit-scrollbar-thumb:hover{background:var(--acc)}
 
-  .app{max-width:1280px;margin:0 auto;padding:12px 14px;display:flex;flex-direction:column;gap:12px;min-height:100vh}
+  .app{position:relative;z-index:1;max-width:1280px;margin:0 auto;padding:12px 14px;display:flex;flex-direction:column;gap:12px;min-height:100vh}
   @media(min-width:900px){.app{height:100vh;overflow:hidden}}
 
   /* Top Header */
@@ -188,10 +198,14 @@ _WEB_HTML = r"""<!DOCTYPE html>
   .sec-hdr.auto{color:var(--green-text);margin-top:6px}
   .empty-msg{padding:24px 14px;text-align:center;color:#888;font-size:13px}
 
-  .row-item{padding:6px 10px;border-radius:5px;display:flex;align-items:center;gap:8px;font-size:13px;color:#ececec;cursor:pointer;transition:background .1s;border-left:2px solid transparent}
+  .row-item{padding:6px 10px;border-radius:5px;display:flex;align-items:center;gap:8px;font-size:13px;color:#ececec;cursor:pointer;transition:background .1s;border-left:2px solid transparent;user-select:none}
   .row-item:hover{background:#353535}
-  .row-item.selected{background:rgba(33,150,243,.16);border-left-color:var(--acc)}
+  .row-item.selected{background:rgba(33,150,243,.20);border-left-color:var(--acc)}
   .row-item.auto-row{color:#c4c4c4}
+  .bulk-bar{display:none;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 8px;background:rgba(33,150,243,.11);border:1px solid rgba(33,150,243,.32);border-radius:7px}
+  .bulk-bar.open{display:flex}
+  .bulk-count{font-size:12px;font-weight:700;color:#90CAF9;margin-right:4px}
+  .bulk-spacer{flex:1}
   .row-num{font-family:Consolas,monospace;font-size:12px;color:var(--txt-dim);min-width:24px}
   .row-title{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .row-dur{font-family:Consolas,monospace;font-size:11.5px;color:var(--txt-dim);flex-shrink:0}
@@ -318,10 +332,12 @@ _WEB_HTML = r"""<!DOCTYPE html>
     .ctx-menu.sheet .ctx-title{font-size:13.5px}
     .ctx-menu.sheet .ctx-item{padding:12px 12px;font-size:14px;border-radius:8px}
     .ctx-menu.sheet .ctx-item svg{width:18px;height:18px}
+    .bulk-bar{display:none!important}
   }
 </style>
 </head>
 <body>
+<div class="web-bg" id="webBg"></div>
 <div class="app" id="appRoot" data-mview="player">
   <audio id="localAudio" preload="auto" playsinline></audio>
 
@@ -421,6 +437,14 @@ _WEB_HTML = r"""<!DOCTYPE html>
             </div>
             <button type="button" class="ibtn ibtn-icon" id="btnRefreshTracks" onclick="loadTracks(true)"></button>
           </div>
+          <div class="bulk-bar" id="musicBulkBar">
+            <span class="bulk-count" id="musicBulkCount"></span>
+            <button type="button" class="ibtn btn-sm" id="btnBulkAddQueue" onclick="bulkLibAction('queue')"></button>
+            <button type="button" class="ibtn btn-sm" id="btnBulkPlayNext" onclick="bulkLibAction('next')"></button>
+            <button type="button" class="ibtn ibtn-red btn-sm" id="btnBulkDelete" onclick="bulkLibAction('delete')"></button>
+            <div class="bulk-spacer"></div>
+            <button type="button" class="ibtn ibtn-icon" id="btnBulkLibClear" onclick="clearLibSelection()"></button>
+          </div>
           <div class="list-box" id="tlist"></div>
           <div class="pane-foot">
             <span id="musicStats"></span>
@@ -435,6 +459,13 @@ _WEB_HTML = r"""<!DOCTYPE html>
             <span class="pill pill-green" id="qAutoPill"></span>
             <div style="flex:1"></div>
             <button type="button" class="ibtn btn-sm" id="btnClearQueue" onclick="uiAction('clear_queue')"></button>
+          </div>
+          <div class="bulk-bar" id="queueBulkBar">
+            <span class="bulk-count" id="queueBulkCount"></span>
+            <button type="button" class="ibtn btn-sm" id="btnBulkQNext" onclick="bulkQueueAction('move_next')"></button>
+            <button type="button" class="ibtn ibtn-red btn-sm" id="btnBulkQRemove" onclick="bulkQueueAction('remove')"></button>
+            <div class="bulk-spacer"></div>
+            <button type="button" class="ibtn ibtn-icon" id="btnBulkQClear" onclick="clearQueueSelection()"></button>
           </div>
           <div class="list-box" id="qlist"></div>
           <div class="pane-foot"><span id="queueHint"></span></div>
@@ -556,9 +587,9 @@ const WEB_STR={
     totalFiles:'Всего файлов: ',
     foundFiles:'Найдено: ',
     shownCap:' (показаны первые 350)',
-    musicHint:'ПКМ по треку — меню действий',
+    musicHint:'ПКМ — меню · Shift/Ctrl — выбор',
     musicHintMob:'Тап по треку — меню действий',
-    queueHint:'ПКМ по треку — меню действий',
+    queueHint:'ПКМ — меню · Shift/Ctrl — выбор',
     queueHintMob:'Тап по треку — меню действий',
     qUser:'Заказ: ',
     qAuto:'Автоплейлист: ',
@@ -595,7 +626,16 @@ const WEB_STR={
     pinTitle:'Введите PIN для доступа',
     pinSubmit:'Войти',
     pinWrong:'Неверный PIN',
-    pinRateLimit:'Слишком много попыток, подождите 30 сек'
+    pinRateLimit:'Слишком много попыток, подождите 30 сек',
+    selectedCount:'Выбрано: ',
+    bulkAddQueue:'В очередь',
+    bulkPlayNext:'Следующими',
+    bulkRemoveQueue:'Убрать',
+    bulkDelete:'Удалить',
+    bulkClear:'Снять выделение',
+    delMultiTitle:'Удалить файлы с диска?',
+    delMultiBody:'Выбранные файлы ({count} шт.) будут безвозвратно удалены с компьютера.',
+    bulkHeader:'Выбрано треков: {count}'
   },
   en:{
     nowPlaying:'Now Playing',
@@ -629,9 +669,9 @@ const WEB_STR={
     totalFiles:'Total files: ',
     foundFiles:'Found: ',
     shownCap:' (showing first 350)',
-    musicHint:'Right-click a track for actions',
+    musicHint:'Right-click — menu · Shift/Ctrl — select',
     musicHintMob:'Tap any track for actions',
-    queueHint:'Right-click a track for actions',
+    queueHint:'Right-click — menu · Shift/Ctrl — select',
     queueHintMob:'Tap any track for actions',
     qUser:'User queue: ',
     qAuto:'Autoplay: ',
@@ -668,7 +708,16 @@ const WEB_STR={
     pinTitle:'Enter PIN to unlock',
     pinSubmit:'Unlock',
     pinWrong:'Invalid PIN',
-    pinRateLimit:'Too many attempts, wait 30s'
+    pinRateLimit:'Too many attempts, wait 30s',
+    selectedCount:'Selected: ',
+    bulkAddQueue:'Add to queue',
+    bulkPlayNext:'Play next',
+    bulkRemoveQueue:'Remove',
+    bulkDelete:'Delete',
+    bulkClear:'Clear selection',
+    delMultiTitle:'Delete files from disk?',
+    delMultiBody:'{count} selected files will be permanently deleted from the host PC.',
+    bulkHeader:'Selected tracks: {count}'
   }
 };
 
@@ -731,11 +780,152 @@ let posSeconds=0;
 let totalSeconds=0;
 let lastTrackName='';
 let lastCoverToken='';
+let lastWallpaperToken='';
 let preMuteVol=50;
 let volTimer=null;
 let trackData=[];
 let lastStatusData=null;
 let lastLogsSig='';
+
+let libSelected=new Set();
+let libAnchorIdx=-1;
+let libRendered=[];
+let libRowEls=[];
+let libBaseStats='';
+
+let qSelected=new Set();
+let qAnchorIdx=-1;
+let qRendered=[];
+let qRowEls=[];
+
+function qRowKey(e){
+  return (e.source||'user')+':'+(e.index||0)+':'+(e.path||e.rel||'');
+}
+
+function syncWebWallpaper(tok){
+  const clean=tok||'';
+  if(clean===lastWallpaperToken) return;
+  lastWallpaperToken=clean;
+  const bg=g('webBg');
+  if(!bg) return;
+  if(clean){
+    bg.style.backgroundImage="url('/api/wallpaper?v="+encodeURIComponent(clean)+"')";
+    document.body.classList.add('has-bg');
+  }else{
+    document.body.classList.remove('has-bg');
+    bg.style.backgroundImage='';
+  }
+}
+
+function applyRangeSelection(ev,idx,items,keyFn,selSet,anchorIdx){
+  const key=keyFn(items[idx]);
+  if(ev.shiftKey&&anchorIdx>=0&&anchorIdx<items.length){
+    try{const s=window.getSelection();if(s)s.removeAllRanges();}catch(e){}
+    if(!ev.ctrlKey&&!ev.metaKey) selSet.clear();
+    const lo=Math.min(anchorIdx,idx);
+    const hi=Math.max(anchorIdx,idx);
+    for(let i=lo;i<=hi;i++) selSet.add(keyFn(items[i]));
+    return anchorIdx;
+  }
+  if(ev.ctrlKey||ev.metaKey){
+    if(selSet.has(key)) selSet.delete(key);
+    else selSet.add(key);
+    return idx;
+  }
+  selSet.clear();
+  selSet.add(key);
+  return idx;
+}
+
+function getSelectedLibItems(){
+  return libRendered.filter(it=>libSelected.has(it.rel));
+}
+
+function getSelectedQueueEntries(){
+  return qRendered.filter(e=>qSelected.has(qRowKey(e)));
+}
+
+function syncLibSelectionUI(){
+  const t=WEB_STR[webLang];
+  libRowEls.forEach((row,i)=>{
+    const it=libRendered[i];
+    if(it) row.classList.toggle('selected',libSelected.has(it.rel));
+  });
+  const count=libSelected.size;
+  const bar=g('musicBulkBar');
+  const canCtrl=isLocalBrowserMode()||clientPerms.can_control;
+  if(bar){
+    bar.classList.toggle('open',!isMobileLayout()&&count>1);
+    g('musicBulkCount').textContent=t.selectedCount+count;
+    g('btnBulkAddQueue').style.display=canCtrl?'inline-flex':'none';
+    g('btnBulkPlayNext').style.display=canCtrl?'inline-flex':'none';
+    g('btnBulkDelete').style.display=clientPerms.can_admin?'inline-flex':'none';
+  }
+  if(libBaseStats){
+    g('musicStats').textContent=count>1?(libBaseStats+'  ·  '+t.selectedCount+count):libBaseStats;
+  }
+}
+
+function syncQueueSelectionUI(){
+  const t=WEB_STR[webLang];
+  qRowEls.forEach((row,i)=>{
+    const e=qRendered[i];
+    if(e) row.classList.toggle('selected',qSelected.has(qRowKey(e)));
+  });
+  const count=qSelected.size;
+  const bar=g('queueBulkBar');
+  const canCtrl=isLocalBrowserMode()||clientPerms.can_control;
+  if(bar){
+    bar.classList.toggle('open',!isMobileLayout()&&count>1&&canCtrl);
+    g('queueBulkCount').textContent=t.selectedCount+count;
+  }
+}
+
+function clearLibSelection(){
+  libSelected.clear();
+  libAnchorIdx=-1;
+  syncLibSelectionUI();
+}
+
+function clearQueueSelection(){
+  qSelected.clear();
+  qAnchorIdx=-1;
+  syncQueueSelectionUI();
+}
+
+function bulkLibAction(mode){
+  const items=getSelectedLibItems();
+  if(!items.length) return;
+  if(mode==='delete'){
+    if(!clientPerms.can_admin){
+      if(clientPerms.pin_required) openPinModal();
+      return;
+    }
+    if(items.length===1) openConfirmDelete(items[0].name,items[0].rel,'',false);
+    else openConfirmBulkDelete(items);
+    return;
+  }
+  if(items.length===1){
+    uiAction(mode==='next'?'play_next':'play',{rel:items[0].rel,query:items[0].name,dur:items[0].dur||0});
+  }else{
+    uiAction('bulk_tracks',{mode,items:items.map(it=>({rel:it.rel,query:it.name,dur:it.dur||0}))});
+  }
+  clearLibSelection();
+}
+
+function bulkQueueAction(op){
+  const entries=getSelectedQueueEntries();
+  if(!entries.length) return;
+  const filtered=op==='remove'?entries.filter(e=>e.source==='user'||e.source==='auto'||e.source==='temp_playlist'):entries;
+  if(!filtered.length) return;
+  if(filtered.length===1){
+    const e=filtered[0];
+    uiAction('queue_item',{op,source:e.source,index:e.index,path:e.path||'',rel:e.rel||''});
+  }else{
+    uiAction('bulk_queue_items',{op,items:filtered.map(e=>({source:e.source,index:e.index,path:e.path||'',rel:e.rel||''}))});
+  }
+  clearQueueSelection();
+}
 
 const g=id=>document.getElementById(id);
 
@@ -810,6 +1000,15 @@ function applyWebLang(){
   g('btnRefreshTracks').innerHTML=SVG.refresh;
   g('btnRefreshTracks').title=t.refresh;
   g('btnClearQueue').innerHTML=SVG.trash+'<span>'+t.clear+'</span>';
+  g('btnBulkAddQueue').innerHTML=SVG.plus+'<span>'+t.bulkAddQueue+'</span>';
+  g('btnBulkPlayNext').innerHTML=SVG.next+'<span>'+t.bulkPlayNext+'</span>';
+  g('btnBulkDelete').innerHTML=SVG.trash+'<span>'+t.bulkDelete+'</span>';
+  g('btnBulkLibClear').innerHTML=SVG.x;
+  g('btnBulkLibClear').title=t.bulkClear;
+  g('btnBulkQNext').innerHTML=SVG.next+'<span>'+t.bulkPlayNext+'</span>';
+  g('btnBulkQRemove').innerHTML=SVG.x+'<span>'+t.bulkRemoveQueue+'</span>';
+  g('btnBulkQClear').innerHTML=SVG.x;
+  g('btnBulkQClear').title=t.bulkClear;
   g('btnStop').title=isLocalBrowserMode()?t.stopBrowserTip:t.tipStop;
   g('btnPrev').title=t.tipPrev;
   g('btnSkip').title=t.tipSkip;
@@ -1005,6 +1204,11 @@ function renderQueueSnapshot(snap){
   }
 
   if(uItems.length===0&&aItems.length===0){
+    qRendered=[];
+    qRowEls=[];
+    qSelected.clear();
+    qAnchorIdx=-1;
+    syncQueueSelectionUI();
     const emp=document.createElement('div');
     emp.className='empty-msg';
     emp.textContent=(autoOn&&autoRand)?t.qAutoRand:t.queueEmpty;
@@ -1012,19 +1216,43 @@ function renderQueueSnapshot(snap){
     return;
   }
 
+  qRendered=[];
+  qRowEls=[];
+  const validKeys=new Set();
+  uItems.forEach(it=>validKeys.add(qRowKey(it)));
+  aItems.forEach(it=>validKeys.add(qRowKey(it)));
+  for(const k of Array.from(qSelected)){
+    if(!validKeys.has(k)) qSelected.delete(k);
+  }
+
   const buildQueueRow=(entry,idx,isAuto)=>{
+    const flatIdx=qRendered.length;
+    qRendered.push(entry);
+    const key=qRowKey(entry);
     const row=document.createElement('div');
-    row.className='row-item'+(isAuto?' auto-row':'');
+    row.className='row-item'+(isAuto?' auto-row':'')+(qSelected.has(key)?' selected':'');
     row.onclick=(ev)=>{
-      selectRow(row);
       if(isMobileLayout()||ev.pointerType==='touch'){
+        selectRow(row);
         openTrackMenu(ev,{type:'queue',entry});
+        return;
       }
+      qAnchorIdx=applyRangeSelection(ev,flatIdx,qRendered,qRowKey,qSelected,qAnchorIdx);
+      syncQueueSelectionUI();
     };
     row.oncontextmenu=(ev)=>{
       ev.preventDefault();
-      selectRow(row);
-      openTrackMenu(ev,{type:'queue',entry});
+      if(!qSelected.has(key)){
+        qSelected.clear();
+        qSelected.add(key);
+        qAnchorIdx=flatIdx;
+        syncQueueSelectionUI();
+      }
+      if(!isMobileLayout()&&qSelected.size>1){
+        openBulkTrackMenu(ev,'queue',getSelectedQueueEntries());
+      }else{
+        openTrackMenu(ev,{type:'queue',entry});
+      }
     };
 
     const num=document.createElement('span');
@@ -1044,6 +1272,7 @@ function renderQueueSnapshot(snap){
       dur.textContent=fmt(entry.duration);
       row.appendChild(dur);
     }
+    qRowEls.push(row);
     return row;
   };
 
@@ -1063,6 +1292,7 @@ function renderQueueSnapshot(snap){
     el.appendChild(h);
     aItems.forEach((it,i)=>el.appendChild(buildQueueRow(it,i,true)));
   }
+  syncQueueSelectionUI();
 }
 
 function renderLogs(lines){
@@ -1686,6 +1916,9 @@ function applyStatusToDOM(d){
     clientPerms=d.permissions;
     syncPinLockUI();
   }
+  syncWebWallpaper(d.wallpaper_token||'');
+  syncLibSelectionUI();
+  syncQueueSelectionUI();
   const prevDisc=serverDiscordEnabled;
   serverDiscordEnabled=d.discord_enabled!==false;
   if(!serverDiscordEnabled){
@@ -1821,8 +2054,8 @@ async function action(a,extra={}){
 }
 
 function uiAction(a,extra={}){
-  if(a==='open_folder'||a==='delete_file'){
-    if(a==='delete_file'&&!clientPerms.can_admin&&clientPerms.pin_required){openPinModal();return;}
+  if(a==='open_folder'||a==='delete_file'||a==='bulk_delete_files'){
+    if((a==='delete_file'||a==='bulk_delete_files')&&!clientPerms.can_admin&&clientPerms.pin_required){openPinModal();return;}
     return action(a,extra);
   }
   if(!isLocalBrowserMode()){
@@ -1872,6 +2105,46 @@ function uiAction(a,extra={}){
   }else if(a==='play_now'){
     const it=findLibraryItem(extra);
     if(it) bStartTrack(it);
+  }else if(a==='bulk_tracks'){
+    const resolved=(extra.items||[]).map(x=>findLibraryItem(x)).filter(Boolean);
+    if(!resolved.length) return;
+    if(extra.mode==='next'){
+      if(!bState.current){
+        bStartTrack(resolved[0]);
+        for(let i=resolved.length-1;i>=1;i--) bState.userQueue.unshift(resolved[i]);
+      }else{
+        for(let i=resolved.length-1;i>=0;i--) bState.userQueue.unshift(resolved[i]);
+      }
+    }else{
+      if(!bState.current){
+        bStartTrack(resolved[0]);
+        for(let i=1;i<resolved.length;i++) bState.userQueue.push(resolved[i]);
+      }else{
+        resolved.forEach(it=>bState.userQueue.push(it));
+      }
+    }
+    renderEffectiveUI();
+  }else if(a==='bulk_queue_items'){
+    const op=extra.op;
+    const raw=extra.items||[];
+    if(!raw.length) return;
+    const keyed=raw.map((e,ord)=>({ord,source:e.source||'user',index:Number(e.index)||0,rel:e.rel||''}));
+    const byPop=[...keyed].sort((a,b)=>a.source===b.source?(b.index-a.index):(a.source<b.source?-1:1));
+    const pickedByOrd=new Map();
+    byPop.forEach(k=>{
+      let p=null;
+      if(k.source==='user'){
+        if(k.index>=0&&k.index<bState.userQueue.length) p=bState.userQueue.splice(k.index,1)[0];
+      }else{
+        if(k.index>=0&&k.index<bState.autoPool.length) p=bState.autoPool.splice(k.index,1)[0];
+      }
+      if(p) pickedByOrd.set(k.ord,p);
+    });
+    if(op==='move_next'){
+      const ordered=keyed.map(k=>pickedByOrd.get(k.ord)).filter(Boolean);
+      for(let i=ordered.length-1;i>=0;i--) bState.userQueue.unshift(ordered[i]);
+    }
+    renderEffectiveUI();
   }else if(a==='queue_item'){
     const op=extra.op;
     const src=extra.source;
@@ -1942,6 +2215,89 @@ function openConfirmDelete(name,rel,rawPath,isCurrent=false){
     await loadTracks(false);
   };
   g('confirmModal').classList.add('open');
+}
+
+function openConfirmBulkDelete(items){
+  const t=WEB_STR[webLang];
+  g('confirmTitle').textContent=t.delMultiTitle;
+  g('confirmBody').textContent=t.delMultiBody.replace('{count}',String(items.length));
+  g('confirmCancelBtn').textContent=t.cancel;
+  const okBtn=g('confirmOkBtn');
+  okBtn.textContent=t.confirmDel;
+  okBtn.onclick=async ()=>{
+    closeConfirmModal();
+    const rels=new Set(items.map(it=>it.rel).filter(Boolean));
+    await action('bulk_delete_files',{items:items.map(it=>({rel:it.rel||'',path:''}))});
+    if(rels.size){
+      bState.userQueue=bState.userQueue.filter(x=>!rels.has(x.rel));
+      bState.autoPool=bState.autoPool.filter(x=>!rels.has(x.rel));
+      if(bState.current&&rels.has(bState.current.rel)) bPlayNextFromQueues(false);
+    }
+    clearLibSelection();
+    await loadTracks(false);
+  };
+  g('confirmModal').classList.add('open');
+}
+
+function openBulkTrackMenu(ev,kind,items){
+  if(!items||items.length<2) return;
+  const t=WEB_STR[webLang];
+  const m=g('ctxMenu');
+  m.textContent='';
+
+  const hdr=document.createElement('div');
+  hdr.className='ctx-hdr';
+  const meta=document.createElement('div');
+  meta.className='ctx-meta';
+  const ttl=document.createElement('div');
+  ttl.className='ctx-title';
+  ttl.textContent=t.bulkHeader.replace('{count}',String(items.length));
+  meta.appendChild(ttl);
+  hdr.appendChild(meta);
+  m.appendChild(hdr);
+
+  const canCtrl=isLocalBrowserMode()||clientPerms.can_control;
+  const addBtn=(svg,label,cls,fn)=>{
+    const b=document.createElement('button');
+    b.type='button';
+    b.className='ctx-item '+(cls||'');
+    b.innerHTML=svg+'<span>'+label+'</span>';
+    b.onclick=()=>{closeCtxMenu();fn();};
+    m.appendChild(b);
+  };
+  const addSep=()=>{
+    const s=document.createElement('div');
+    s.className='ctx-sep';
+    m.appendChild(s);
+  };
+
+  if(kind==='track'){
+    if(canCtrl){
+      addBtn(SVG.plus,t.ctxAddQueue+' ('+items.length+')','ico-blue',()=>bulkLibAction('queue'));
+      addBtn(SVG.next,t.ctxPlayNext+' ('+items.length+')','ico-blue',()=>bulkLibAction('next'));
+    }
+    if(clientPerms.can_admin){
+      if(m.childNodes.length>1) addSep();
+      addBtn(SVG.trash,t.ctxDeleteDisk+' ('+items.length+')','danger',()=>bulkLibAction('delete'));
+    }
+  }else if(kind==='queue'&&canCtrl){
+    addBtn(SVG.next,t.ctxPlayNext+' ('+items.length+')','ico-blue',()=>bulkQueueAction('move_next'));
+    const removable=items.filter(e=>e.source==='user'||e.source==='auto'||e.source==='temp_playlist');
+    if(removable.length){
+      addBtn(SVG.x,t.ctxRemoveQueue+' ('+removable.length+')','danger',()=>bulkQueueAction('remove'));
+    }
+  }
+
+  g('ctxBackdrop').classList.add('open');
+  m.classList.remove('sheet');
+  m.classList.add('open');
+  m.style.left='0px';
+  m.style.top='0px';
+  const rect=m.getBoundingClientRect();
+  const x=Math.max(8,Math.min((ev?ev.clientX:100),window.innerWidth-rect.width-8));
+  const y=Math.max(8,Math.min((ev?ev.clientY:100),window.innerHeight-rect.height-8));
+  m.style.left=x+'px';
+  m.style.top=y+'px';
 }
 
 function openCurrentTrackMenu(ev){
@@ -2081,7 +2437,37 @@ function openTrackMenu(ev,ctx){
 }
 
 document.addEventListener('keydown',(ev)=>{
-  if(ev.key==='Escape'){closeCtxMenu();closeConfirmModal();closePinModal();}
+  const tag=(ev.target&&ev.target.tagName)||'';
+  const inInput=tag==='INPUT'||tag==='TEXTAREA'||(ev.target&&ev.target.isContentEditable);
+  const anyModal=g('ctxMenu').classList.contains('open')||g('confirmModal').classList.contains('open')||g('pinModal').classList.contains('open');
+  if(ev.key==='Escape'){
+    if(anyModal){closeCtxMenu();closeConfirmModal();closePinModal();return;}
+    if(activeTab==='music'&&libSelected.size>0) clearLibSelection();
+    else if(activeTab==='queue'&&qSelected.size>0) clearQueueSelection();
+    return;
+  }
+  if(inInput||anyModal||isMobileLayout()) return;
+  if((ev.ctrlKey||ev.metaKey)&&(ev.key==='a'||ev.key==='A')){
+    if(activeTab==='music'&&libRendered.length>0){
+      ev.preventDefault();
+      libSelected=new Set(libRendered.map(it=>it.rel));
+      syncLibSelectionUI();
+    }else if(activeTab==='queue'&&qRendered.length>0){
+      ev.preventDefault();
+      qSelected=new Set(qRendered.map(qRowKey));
+      syncQueueSelectionUI();
+    }
+    return;
+  }
+  if(ev.key==='Delete'){
+    if(activeTab==='queue'&&qSelected.size>0){
+      ev.preventDefault();
+      bulkQueueAction('remove');
+    }else if(activeTab==='music'&&libSelected.size>0&&clientPerms.can_admin){
+      ev.preventDefault();
+      bulkLibAction('delete');
+    }
+  }
 });
 window.addEventListener('resize',()=>{
   const t=WEB_STR[webLang];
@@ -2134,9 +2520,19 @@ function renderTracks(list){
   let statsTxt=t.totalFiles+total;
   if(hasQuery) statsTxt+='  ·  '+t.foundFiles+list.length;
   if(list.length>MAX_RENDER_TRACKS) statsTxt+=t.shownCap;
+  libBaseStats=statsTxt;
   g('musicStats').textContent=statsTxt;
 
+  libRendered=slice;
+  libRowEls=[];
+  const validRels=new Set(slice.map(x=>x.rel));
+  for(const k of Array.from(libSelected)){
+    if(!validRels.has(k)) libSelected.delete(k);
+  }
+
   if(slice.length===0){
+    libAnchorIdx=-1;
+    syncLibSelectionUI();
     const emp=document.createElement('div');
     emp.className='empty-msg';
     emp.textContent='—';
@@ -2144,19 +2540,31 @@ function renderTracks(list){
     return;
   }
 
-  slice.forEach((item)=>{
+  slice.forEach((item,idx)=>{
     const row=document.createElement('div');
-    row.className='row-item';
+    row.className='row-item'+(libSelected.has(item.rel)?' selected':'');
     row.onclick=(ev)=>{
-      selectRow(row);
       if(isMobileLayout()||ev.pointerType==='touch'){
+        selectRow(row);
         openTrackMenu(ev,{type:'track',item});
+        return;
       }
+      libAnchorIdx=applyRangeSelection(ev,idx,libRendered,x=>x.rel,libSelected,libAnchorIdx);
+      syncLibSelectionUI();
     };
     row.oncontextmenu=(ev)=>{
       ev.preventDefault();
-      selectRow(row);
-      openTrackMenu(ev,{type:'track',item});
+      if(!libSelected.has(item.rel)){
+        libSelected.clear();
+        libSelected.add(item.rel);
+        libAnchorIdx=idx;
+        syncLibSelectionUI();
+      }
+      if(!isMobileLayout()&&libSelected.size>1){
+        openBulkTrackMenu(ev,'track',getSelectedLibItems());
+      }else{
+        openTrackMenu(ev,{type:'track',item});
+      }
     };
 
     const title=document.createElement('span');
@@ -2171,8 +2579,10 @@ function renderTracks(list){
       row.appendChild(dur);
     }
 
+    libRowEls.push(row);
     el.appendChild(row);
   });
+  syncLibSelectionUI();
 }
 
 function searchTracks(){
@@ -2344,6 +2754,20 @@ class BotWebServer:
                 return p_clean
             return ""
 
+        def _web_wallpaper_info() -> tuple[str, str]:
+            if not bt.config.web_wallpaper_enabled:
+                return "", ""
+            wp = (bt.config.web_wallpaper_path or "").strip()
+            if not wp or not os.path.isfile(wp):
+                return "", ""
+            try:
+                st = os.stat(wp)
+                sig = f"{wp}:{st.st_mtime_ns}:{st.st_size}"
+            except OSError:
+                return "", ""
+            tok = hashlib.sha1(sig.encode("utf-8", errors="ignore")).hexdigest()[:12]
+            return wp, tok
+
         async def _api_status(request):
             guild_id = bt._resolve_active_guild_id()
             state = bt.guild_states.get(guild_id) if guild_id else None
@@ -2354,6 +2778,7 @@ class BotWebServer:
             if cur_path:
                 track_token = hashlib.sha1(cur_path.encode("utf-8", errors="ignore")).hexdigest()[:12]
             cover_token = track_token if bt.config.show_album_art else ""
+            _, wallpaper_token = _web_wallpaper_info()
 
             vc = None
             if bt.bot and guild_id:
@@ -2370,6 +2795,7 @@ class BotWebServer:
                 "now_playing_rel": cur_rel,
                 "track_token": track_token,
                 "cover_token": cover_token,
+                "wallpaper_token": wallpaper_token,
                 "position": state.elapsed_seconds if state else 0,
                 "duration": current.get("duration", 0),
                 "is_paused": bool((vc and vc.is_paused()) or (state and state.manual_paused)),
@@ -2390,6 +2816,15 @@ class BotWebServer:
             return aio_web.Response(
                 text=json.dumps(data, ensure_ascii=False),
                 content_type="application/json",
+            )
+
+        async def _api_wallpaper(_request):
+            wp_path, _tok = _web_wallpaper_info()
+            if not wp_path:
+                return aio_web.Response(status=404)
+            return aio_web.FileResponse(
+                wp_path,
+                headers={"Cache-Control": "private, max-age=300"},
             )
 
         async def _api_cover(_request):
@@ -2504,6 +2939,26 @@ class BotWebServer:
                 self._track_cover_cache.pop(target_path, None)
                 return aio_web.Response(status=200 if ok else 500, text="ok" if ok else "failed")
 
+            if act == "bulk_delete_files":
+                if not perms["can_admin"]:
+                    return aio_web.Response(status=403, text="forbidden")
+                raw_items = body.get("items")
+                if not isinstance(raw_items, list) or not raw_items:
+                    return aio_web.Response(status=400, text="empty items")
+                deleted_any = False
+                for entry in raw_items:
+                    if not isinstance(entry, dict):
+                        continue
+                    target_path = _resolve_whitelisted_file_path(
+                        str(entry.get("rel") or ""), str(entry.get("path") or ""), False
+                    )
+                    if target_path and os.path.isfile(target_path):
+                        ok = await bt.delete_file_from_disk(target_path)
+                        self._track_cover_cache.pop(target_path, None)
+                        if ok:
+                            deleted_any = True
+                return aio_web.Response(status=200 if deleted_any else 404, text="ok" if deleted_any else "not found")
+
             if act == "stop":
                 if not perms["can_admin"]:
                     return aio_web.Response(status=403, text="forbidden")
@@ -2557,6 +3012,32 @@ class BotWebServer:
                 found = _resolve_track(body)
                 if found and bt.loop and bt.loop.is_running():
                     bt.play_track_now_from_gui.emit(found["path"], found["display_name"])
+            elif act == "bulk_tracks":
+                mode = str(body.get("mode") or "queue")
+                raw_items = body.get("items")
+                if mode in ("queue", "next") and isinstance(raw_items, list) and bt.loop and bt.loop.is_running():
+                    resolved = []
+                    for entry in raw_items:
+                        if not isinstance(entry, dict):
+                            continue
+                        found = _resolve_track(entry)
+                        if found:
+                            resolved.append((found["path"], found["display_name"]))
+                    if resolved:
+                        bt.on_bulk_tracks_from_gui(mode, resolved)
+            elif act == "bulk_queue_items":
+                op = str(body.get("op") or "")
+                raw_items = body.get("items")
+                if op in ("remove", "move_next") and isinstance(raw_items, list):
+                    valid_items = []
+                    for entry in raw_items:
+                        if not isinstance(entry, dict):
+                            continue
+                        path = str(entry.get("path") or "")
+                        if path and _is_whitelisted_path(path):
+                            valid_items.append(entry)
+                    if valid_items:
+                        bt.on_bulk_queue_action(op, valid_items)
             elif act == "queue_item":
                 op = str(body.get("op") or "")
                 src = str(body.get("source") or "user")
@@ -2633,6 +3114,7 @@ class BotWebServer:
         app.router.add_get("/api/status", _api_status)
         app.router.add_post("/api/auth", _api_auth)
         app.router.add_get("/api/cover", _api_cover)
+        app.router.add_get("/api/wallpaper", _api_wallpaper)
         app.router.add_get("/api/track_cover", _api_track_cover)
         app.router.add_get("/api/stream", _api_stream)
         app.router.add_post("/api/action", _api_action)
