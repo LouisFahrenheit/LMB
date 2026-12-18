@@ -49,6 +49,25 @@ def _is_voice_active(vc: Optional[discord.VoiceClient]) -> bool:
     return bool(vc and vc.is_connected() and (vc.is_playing() or vc.is_paused()))
 
 
+def _collect_id_set(*sources) -> set[int]:
+    ids: set[int] = set()
+    for src in sources:
+        if src is None:
+            continue
+        if isinstance(src, (list, tuple, set)):
+            for val in src:
+                try:
+                    ids.add(int(val))
+                except (TypeError, ValueError):
+                    pass
+        else:
+            try:
+                ids.add(int(src))
+            except (TypeError, ValueError):
+                pass
+    return ids
+
+
 def member_has_roles(member, guild, bot, required_role_id, admin_role_id=None, check_admin: bool = True) -> bool:
     if not guild:
         return False
@@ -58,15 +77,33 @@ def member_has_roles(member, guild, bot, required_role_id, admin_role_id=None, c
         member = guild.get_member(member.id)
     if not member:
         return False
-    if admin_role_id:
+
+    cfg = bot.config
+    admin_ids = _collect_id_set(
+        admin_role_id,
+        getattr(cfg, "admin_role_ids", None),
+        getattr(cfg, "admin_user_ids", None),
+    )
+
+    if admin_ids:
+        if member.id in admin_ids:
+            return True
         for role in member.roles:
-            if role.id == admin_role_id:
+            if role.id in admin_ids:
                 return True
     if check_admin:
         return False
-    if required_role_id:
+
+    ctrl_ids = _collect_id_set(
+        required_role_id,
+        getattr(cfg, "control_role_ids", None),
+        getattr(cfg, "control_user_ids", None),
+    )
+    if ctrl_ids:
+        if member.id in ctrl_ids:
+            return True
         for role in member.roles:
-            if role.id == required_role_id:
+            if role.id in ctrl_ids:
                 return True
     return False
 
@@ -1981,12 +2018,47 @@ class DiscordBotThread(QThread):
                             "voice_channel": is_vc,
                         }
                     )
+            roles = []
+            for role in sorted(getattr(guild, "roles", []), key=lambda r: getattr(r, "position", 0), reverse=True):
+                if getattr(role, "is_default", lambda: False)():
+                    continue
+                color_val = getattr(getattr(role, "color", None), "value", 0)
+                roles.append(
+                    {
+                        "id": role.id,
+                        "name": role.name,
+                        "color": f"#{color_val:06x}" if color_val else "",
+                    }
+                )
+
+            members_map: dict[int, dict] = {}
+            for m in list(getattr(guild, "members", [])):
+                if getattr(m, "bot", False):
+                    continue
+                members_map[m.id] = {
+                    "id": m.id,
+                    "name": getattr(m, "display_name", m.name),
+                    "username": m.name,
+                }
+            for vc in getattr(guild, "voice_channels", []):
+                for m in getattr(vc, "members", []):
+                    if getattr(m, "bot", False) or m.id in members_map:
+                        continue
+                    members_map[m.id] = {
+                        "id": m.id,
+                        "name": getattr(m, "display_name", m.name),
+                        "username": m.name,
+                    }
+            members = sorted(members_map.values(), key=lambda x: x["name"].lower())
+
             guilds_data.append(
                 {
                     "id": guild.id,
                     "name": guild.name,
                     "voice_channels": voice_channels,
                     "text_channels": text_channels,
+                    "roles": roles,
+                    "members": members,
                 }
             )
         return guilds_data
@@ -3401,11 +3473,13 @@ class DiscordBotThread(QThread):
             self._library_watch_task = asyncio.create_task(self._library_watch_loop())
             self._progress_task = asyncio.create_task(self._progress_broadcast_loop())
 
+            try_members_intent = True
             while self.is_running:
                 try:
                     intents = discord.Intents.default()
                     intents.message_content = True
                     intents.voice_states = True
+                    intents.members = try_members_intent
                     self.bot = commands.Bot(command_prefix="!", intents=intents)
                     self.setup_commands()
 
@@ -3426,6 +3500,14 @@ class DiscordBotThread(QThread):
                     break
 
                 except discord.errors.PrivilegedIntentsRequired as err:
+                    if try_members_intent:
+                        try_members_intent = False
+                        try:
+                            if self.bot and not self.bot.is_closed():
+                                await self.bot.close()
+                        except Exception:
+                            pass
+                        continue
                     self.log(self.tr.t("log_critical_bot").format(err), is_error=True)
                     self.log(self.tr.t("log_privileged_intents_hint"), is_error=True)
                     break

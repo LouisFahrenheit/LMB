@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, QThread, QUrl, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QThread, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
     QBrush,
@@ -29,6 +29,8 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QCompleter,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -172,6 +174,19 @@ class StyledComboBox(QComboBox):
 
 class StyledCheckBox(QCheckBox):
     """QCheckBox с чёткой белой галочкой поверх акцентного индикатора."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(self._escape_ampersand(text), parent)
+
+    def setText(self, text: str) -> None:
+        super().setText(self._escape_ampersand(text))
+
+    @staticmethod
+    def _escape_ampersand(text: str) -> str:
+        # Qt interprets a single '&' as a mnemonic shortcut (renders as '_').
+        if "&" not in text:
+            return text
+        return text.replace("&&", "&").replace("&", "&&")
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
@@ -874,6 +889,629 @@ class QueueListWidget(QListWidget):
         super().keyPressEvent(event)
 
 
+def _color_dot_icon(hex_color: str, size: int = 10) -> QIcon:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    col = QColor(hex_color) if hex_color else QColor("#64B5F6")
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(col)
+    p.drawEllipse(1, 1, size - 2, size - 2)
+    p.end()
+    return QIcon(pm)
+
+
+class DropdownComboBox(QComboBox):
+    """QComboBox с чёткой векторной стрелкой вниз на кнопке раскрытия."""
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        col = QColor("#d4d4d4") if self.isEnabled() else QColor("#6e6e6e")
+        pen = QPen(col, 1.8)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        cx = self.width() - 12.0
+        cy = self.height() / 2.0
+        p.drawLine(QPointF(cx - 4.0, cy - 2.0), QPointF(cx, cy + 2.5))
+        p.drawLine(QPointF(cx, cy + 2.5), QPointF(cx + 4.0, cy - 2.0))
+        p.end()
+
+
+class AccessListCard(QFrame):
+    """Карточка управления списком ролей и пользователей (выбор из списка + ручной ввод ID)."""
+
+    changed = pyqtSignal()
+
+    def __init__(self, accent_color: str = "#cfcfcf", btn_color: str = "#3c3c3c", btn_hover: str = "#4c4c4c", parent=None):
+        super().__init__(parent)
+        self._accent = accent_color
+        self._entries: list[dict] = []  # [{"kind": "role"|"user"|"id", "id": int, "label": str, "color": str}]
+        self._known_roles: dict[int, dict] = {}
+        self._known_members: dict[int, dict] = {}
+        self._lbl_role = "Роль"
+        self._lbl_user = "Юзер"
+        self._lbl_empty = "Список пуст"
+        self._lbl_remove_tip = "Удалить"
+        self._lbl_grp_roles = "── Роли сервера ──"
+        self._lbl_grp_users = "── Пользователи ──"
+        self._lbl_no_server_items = "Запустите бота для загрузки ролей и участников"
+        self._lbl_invalid = "Invalid ID"
+        self._lbl_error = "Error"
+
+        self.setObjectName("accessListCard")
+        self.setStyleSheet(
+            """
+            QFrame#accessListCard {
+                background-color: #272727;
+                border: 1px solid #3f3f3f;
+                border-radius: 8px;
+            }
+            QFrame#accessListCard:disabled {
+                background-color: #242424;
+                border-color: #333333;
+            }
+            """
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(9, 8, 9, 8)
+        root.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        self._dot = QLabel()
+        self._dot.setFixedSize(8, 8)
+        self._dot.setStyleSheet(f"background-color: {accent_color}; border-radius: 4px; border: none;")
+        hdr.addWidget(self._dot)
+
+        self._title_lbl = QLabel("")
+        self._title_lbl.setStyleSheet("color: #f0f0f0; font-size: 12.5px; font-weight: 700; background: transparent; border: none;")
+        hdr.addWidget(self._title_lbl, 1)
+
+        self._count_badge = QLabel("0")
+        self._count_badge.setStyleSheet(
+            f"""
+            QLabel {{
+                color: {accent_color};
+                background-color: rgba(255, 255, 255, 0.06);
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 9px;
+                font-size: 11px;
+                font-weight: 700;
+                padding: 1px 7px;
+            }}
+            """
+        )
+        hdr.addWidget(self._count_badge)
+        root.addLayout(hdr)
+
+        add_row = QHBoxLayout()
+        add_row.setSpacing(5)
+
+        self._combo = DropdownComboBox()
+        self._combo.setEditable(True)
+        self._combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._combo.setMaxVisibleItems(12)
+        self._combo.setFixedHeight(CONTROL_H)
+        self._combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._combo.setMinimumWidth(140)
+        self._combo.setStyleSheet(
+            """
+            QComboBox {
+                background-color: #363636;
+                color: #f0f0f0;
+                border: 1px solid #4e4e4e;
+                border-radius: 6px;
+                padding: 2px 28px 2px 8px;
+                font-size: 12px;
+            }
+            QComboBox:focus, QComboBox:hover { border-color: #2196F3; }
+            QComboBox:disabled { background-color: #2c2c2c; color: #777777; border-color: #3a3a3a; }
+            QComboBox::drop-down {
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 24px;
+                border-left: 1px solid #4e4e4e;
+                border-top-right-radius: 6px;
+                border-bottom-right-radius: 6px;
+                background-color: #404040;
+            }
+            QComboBox::drop-down:hover { background-color: #4d4d4d; }
+            QComboBox::down-arrow { image: none; width: 0px; height: 0px; border: none; }
+            QComboBox QAbstractItemView {
+                background-color: #2e2e2e;
+                color: #ececec;
+                border: 1px solid #525252;
+                selection-background-color: #0961aa;
+                selection-color: #ffffff;
+                outline: none;
+                padding: 3px;
+            }
+            """
+        )
+        if self._combo.view() is not None:
+            self._combo.view().setMinimumWidth(260)
+        le = self._combo.lineEdit()
+        if le is not None:
+            le.returnPressed.connect(self._on_add_clicked)
+        comp = QCompleter(self._combo.model(), self._combo)
+        comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        comp.setFilterMode(Qt.MatchFlag.MatchContains)
+        self._combo.setCompleter(comp)
+        add_row.addWidget(self._combo, 1)
+
+        self._add_btn = ModernButton("", color=btn_color, hover_color=btn_hover, height=CONTROL_H, icon_name="plus")
+        self._add_btn.clicked.connect(self._on_add_clicked)
+        add_row.addWidget(self._add_btn)
+        root.addLayout(add_row)
+
+        self._list = QueueListWidget()
+        self._list.setMinimumHeight(210)
+        self._list.setSpacing(2)
+        self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._list.setStyleSheet(
+            """
+            QListWidget {
+                background-color: #1f1f1f;
+                border: 1px solid #383838;
+                border-radius: 6px;
+                padding: 3px;
+                outline: none;
+            }
+            QListWidget::item {
+                border-radius: 5px;
+                padding: 0px;
+            }
+            QListWidget::item:selected {
+                background-color: rgba(33, 150, 243, 0.18);
+            }
+            QListWidget:disabled {
+                background-color: #222222;
+                border-color: #303030;
+            }
+            """
+        )
+        self._list.delete_pressed.connect(self._remove_selected_row)
+        root.addWidget(self._list)
+
+        self._rebuild_list()
+
+    def retranslate(
+        self,
+        title: str,
+        placeholder: str,
+        add_tip: str,
+        remove_tip: str,
+        role_lbl: str,
+        user_lbl: str,
+        empty_lbl: str,
+        grp_roles: str,
+        grp_users: str,
+        no_server_items: str,
+        invalid_msg: str,
+        error_title: str,
+    ) -> None:
+        self._title_lbl.setText(title)
+        le = self._combo.lineEdit()
+        if le is not None:
+            le.setPlaceholderText(placeholder)
+        self._add_btn.setText(add_tip)
+        self._add_btn.setToolTip(add_tip)
+        self._lbl_remove_tip = remove_tip
+        self._lbl_role = role_lbl
+        self._lbl_user = user_lbl
+        self._lbl_empty = empty_lbl
+        self._lbl_grp_roles = grp_roles
+        self._lbl_grp_users = grp_users
+        self._lbl_no_server_items = no_server_items
+        self._lbl_invalid = invalid_msg
+        self._lbl_error = error_title
+        self._rebuild_combo_headers()
+        self._rebuild_list()
+
+    def _rebuild_combo_headers(self) -> None:
+        for i in range(self._combo.count()):
+            data = self._combo.itemData(i)
+            if data == "__hdr_roles__":
+                self._combo.setItemText(i, self._lbl_grp_roles)
+            elif data == "__hdr_users__":
+                self._combo.setItemText(i, self._lbl_grp_users)
+            elif data == "__hdr_empty__":
+                self._combo.setItemText(i, self._lbl_no_server_items)
+
+    def set_available_choices(self, roles: list[dict], members: list[dict]) -> None:
+        self._known_roles = {int(r["id"]): r for r in roles if r.get("id")}
+        self._known_members = {int(m["id"]): m for m in members if m.get("id")}
+
+        prev_text = self._combo.currentText()
+        self._combo.blockSignals(True)
+        self._combo.clear()
+
+        model = self._combo.model()
+        if not roles and not members:
+            self._combo.addItem(self._lbl_no_server_items, "__hdr_empty__")
+            it = model.item(self._combo.count() - 1) if hasattr(model, "item") else None
+            if it is not None:
+                it.setFlags(Qt.ItemFlag.NoItemFlags)
+        if roles:
+            self._combo.addItem(self._lbl_grp_roles, "__hdr_roles__")
+            it = model.item(self._combo.count() - 1) if hasattr(model, "item") else None
+            if it is not None:
+                it.setFlags(Qt.ItemFlag.NoItemFlags)
+            for r in roles:
+                rid = int(r["id"])
+                name = str(r.get("name") or rid)
+                g_suf = f" ({r['guild']})" if r.get("guild") else ""
+                color = str(r.get("color") or "")
+                disp = f"@{name}{g_suf}"
+                self._combo.addItem(
+                    _color_dot_icon(color or "#64B5F6", 10),
+                    disp,
+                    {"kind": "role", "id": rid, "label": f"@{name}", "color": color},
+                )
+
+        if members:
+            self._combo.addItem(self._lbl_grp_users, "__hdr_users__")
+            it = model.item(self._combo.count() - 1) if hasattr(model, "item") else None
+            if it is not None:
+                it.setFlags(Qt.ItemFlag.NoItemFlags)
+            for m in members:
+                uid = int(m["id"])
+                name = str(m.get("name") or uid)
+                uname = str(m.get("username") or "")
+                disp = f"{name} (@{uname})" if uname and uname.lower() != name.lower() else name
+                self._combo.addItem(
+                    _color_dot_icon("#81c784", 10),
+                    disp,
+                    {"kind": "user", "id": uid, "label": name, "color": ""},
+                )
+
+        self._combo.setCurrentIndex(-1)
+        if prev_text:
+            self._combo.setEditText(prev_text)
+        self._combo.blockSignals(False)
+
+        # Refresh kind/labels/colors on already added entries when bot provides guild data
+        updated = False
+        for entry in self._entries:
+            eid = entry["id"]
+            if eid in self._known_roles:
+                r = self._known_roles[eid]
+                new_lbl = f"@{r['name']}"
+                new_col = str(r.get("color") or "")
+                if entry.get("kind") != "role" or entry.get("label") != new_lbl or entry.get("color") != new_col:
+                    entry["kind"] = "role"
+                    entry["label"] = new_lbl
+                    entry["color"] = new_col
+                    updated = True
+            elif eid in self._known_members:
+                m = self._known_members[eid]
+                new_lbl = str(m.get("name") or eid)
+                if entry.get("kind") != "user" or entry.get("label") != new_lbl:
+                    entry["kind"] = "user"
+                    entry["label"] = new_lbl
+                    entry["color"] = ""
+                    updated = True
+        if updated:
+            self._rebuild_list()
+
+    def set_entries(self, role_ids: list[int], user_ids: list[int], labels_map: Optional[dict[str, str]] = None) -> None:
+        labels = labels_map or {}
+        entries: list[dict] = []
+        seen: set[int] = set()
+        for rid in role_ids or []:
+            eid = int(rid)
+            if eid in seen:
+                continue
+            seen.add(eid)
+            if eid in self._known_roles:
+                r_info = self._known_roles[eid]
+                entries.append(
+                    {"kind": "role", "id": eid, "label": f"@{r_info['name']}", "color": str(r_info.get("color") or "")}
+                )
+            elif eid in self._known_members:
+                m_info = self._known_members[eid]
+                entries.append({"kind": "user", "id": eid, "label": str(m_info["name"]), "color": ""})
+            else:
+                lbl = str(labels.get(str(eid), "") or "")
+                kind = "role" if lbl.startswith("@") else "id"
+                entries.append({"kind": kind, "id": eid, "label": lbl, "color": ""})
+        for uid in user_ids or []:
+            eid = int(uid)
+            if eid in seen:
+                continue
+            seen.add(eid)
+            if eid in self._known_members:
+                m_info = self._known_members[eid]
+                entries.append({"kind": "user", "id": eid, "label": str(m_info["name"]), "color": ""})
+            elif eid in self._known_roles:
+                r_info = self._known_roles[eid]
+                entries.append(
+                    {"kind": "role", "id": eid, "label": f"@{r_info['name']}", "color": str(r_info.get("color") or "")}
+                )
+            else:
+                lbl = str(labels.get(str(eid), "") or "")
+                entries.append({"kind": "user", "id": eid, "label": lbl, "color": ""})
+        self._entries = entries
+        self._rebuild_list()
+
+    def get_entries(self) -> tuple[list[int], list[int], dict[str, str]]:
+        role_ids: list[int] = []
+        user_ids: list[int] = []
+        labels: dict[str, str] = {}
+        for e in self._entries:
+            eid = int(e["id"])
+            if e["kind"] == "user":
+                user_ids.append(eid)
+            else:
+                role_ids.append(eid)
+            if e.get("label"):
+                labels[str(eid)] = str(e["label"])
+        return role_ids, user_ids, labels
+
+    def _on_add_clicked(self) -> None:
+        raw_text = self._combo.currentText().strip()
+        if not raw_text:
+            return
+
+        chosen: Optional[dict] = None
+        cur_idx = self._combo.currentIndex()
+        if cur_idx >= 0 and self._combo.itemText(cur_idx).strip() == raw_text:
+            data = self._combo.itemData(cur_idx)
+            if isinstance(data, dict) and data.get("id"):
+                chosen = dict(data)
+
+        if chosen is None:
+            for i in range(self._combo.count()):
+                if self._combo.itemText(i).strip().lower() == raw_text.lower():
+                    data = self._combo.itemData(i)
+                    if isinstance(data, dict) and data.get("id"):
+                        chosen = dict(data)
+                        break
+
+        if chosen is None:
+            # Manual ID entry (auto-detects role/user from Discord data or stores as generic ID)
+            cleaned = raw_text.strip()
+            inferred_kind = "id"
+            if cleaned.startswith("<@&") and cleaned.endswith(">"):
+                inferred_kind = "role"
+                cleaned = cleaned[3:-1]
+            elif cleaned.startswith("<@!") and cleaned.endswith(">"):
+                inferred_kind = "user"
+                cleaned = cleaned[3:-1]
+            elif cleaned.startswith("<@") and cleaned.endswith(">"):
+                inferred_kind = "user"
+                cleaned = cleaned[2:-1]
+            if cleaned.isdigit() and int(cleaned) > 0:
+                num_id = int(cleaned)
+                if num_id in self._known_roles:
+                    r = self._known_roles[num_id]
+                    chosen = {
+                        "kind": "role",
+                        "id": num_id,
+                        "label": f"@{r['name']}",
+                        "color": str(r.get("color") or ""),
+                    }
+                elif num_id in self._known_members:
+                    m = self._known_members[num_id]
+                    chosen = {"kind": "user", "id": num_id, "label": str(m["name"]), "color": ""}
+                else:
+                    chosen = {"kind": inferred_kind, "id": num_id, "label": "", "color": ""}
+
+        if chosen is None:
+            QMessageBox.warning(self, self._lbl_error, self._lbl_invalid)
+            return
+
+        if not any(int(e["id"]) == int(chosen["id"]) for e in self._entries):
+            self._entries.append(chosen)
+            self._rebuild_list()
+            self.changed.emit()
+
+        self._combo.blockSignals(True)
+        self._combo.setCurrentIndex(-1)
+        self._combo.setEditText("")
+        self._combo.blockSignals(False)
+
+    def _remove_entry(self, kind: str, target_id: int) -> None:
+        before = len(self._entries)
+        self._entries = [e for e in self._entries if not (e["kind"] == kind and int(e["id"]) == int(target_id))]
+        if len(self._entries) != before:
+            self._rebuild_list()
+            self.changed.emit()
+
+    def _remove_selected_row(self) -> None:
+        item = self._list.currentItem()
+        if not item:
+            return
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(data, tuple) and len(data) == 2:
+            self._remove_entry(data[0], data[1])
+
+    def _rebuild_list(self) -> None:
+        self._list.clear()
+        self._count_badge.setText(str(len(self._entries)))
+        if not self._entries:
+            ph = QListWidgetItem(self._lbl_empty)
+            ph.setFlags(Qt.ItemFlag.NoItemFlags)
+            ph.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            ph.setForeground(QBrush(QColor("#757575")))
+            ph.setSizeHint(QSize(0, 32))
+            self._list.addItem(ph)
+            return
+
+        for entry in self._entries:
+            kind = entry["kind"]
+            eid = int(entry["id"])
+            label = str(entry.get("label") or "")
+            color = str(entry.get("color") or "")
+
+            it = QListWidgetItem()
+            it.setData(Qt.ItemDataRole.UserRole, (kind, eid))
+            it.setSizeHint(QSize(0, 30))
+            self._list.addItem(it)
+
+            row_w = QWidget()
+            row_w.setStyleSheet("background: transparent;")
+            rl = QHBoxLayout(row_w)
+            rl.setContentsMargins(6, 2, 4, 2)
+            rl.setSpacing(6)
+
+            badge_txt = self._lbl_role if kind == "role" else (self._lbl_user if kind == "user" else "ID")
+            badge_col = (
+                color
+                if (kind == "role" and color)
+                else ("#64B5F6" if kind == "role" else ("#81c784" if kind == "user" else "#b0bec5"))
+            )
+            badge = QLabel(badge_txt)
+            badge.setStyleSheet(
+                f"""
+                QLabel {{
+                    color: {badge_col};
+                    background-color: rgba(255, 255, 255, 0.06);
+                    border: 1px solid {badge_col};
+                    border-radius: 4px;
+                    font-size: 10px;
+                    font-weight: 700;
+                    padding: 1px 5px;
+                }}
+                """
+            )
+            badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            rl.addWidget(badge)
+
+            main_txt = label if label else str(eid)
+            name_lbl = QLabel(main_txt)
+            name_lbl.setStyleSheet("color: #f0f0f0; font-size: 12px; font-weight: 600; background: transparent;")
+            name_lbl.setToolTip(f"{main_txt}  (ID: {eid})")
+            rl.addWidget(name_lbl, 1)
+
+            if label:
+                id_lbl = QLabel(str(eid))
+                id_lbl.setStyleSheet("color: #808080; font-family: Consolas, monospace; font-size: 10.5px; background: transparent;")
+                id_lbl.setToolTip(str(eid))
+                rl.addWidget(id_lbl)
+
+            rm_btn = QPushButton()
+            rm_btn.setFixedSize(22, 22)
+            rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            rm_btn.setIcon(vector_icon("x", 12, "#b5b5b5"))
+            rm_btn.setIconSize(QSize(12, 12))
+            rm_btn.setToolTip(self._lbl_remove_tip)
+            rm_btn.setStyleSheet(
+                """
+                QPushButton {
+                    background: transparent;
+                    border: none;
+                    border-radius: 4px;
+                }
+                QPushButton:hover {
+                    background-color: rgba(194, 22, 10, 0.35);
+                }
+                """
+            )
+            rm_btn.clicked.connect(lambda _chk=False, k=kind, i=eid: self._remove_entry(k, i))
+            rl.addWidget(rm_btn)
+
+            self._list.setItemWidget(it, row_w)
+
+
+class AccessControlDialog(QDialog):
+    """Модальное окно настройки списков ролей и пользователей (Управление / Админы)."""
+
+    def __init__(self, translator: Translator, parent=None, on_refresh=None):
+        super().__init__(parent)
+        self.tr = translator
+        self._on_refresh = on_refresh
+        self.setModal(True)
+        self.setWindowTitle(self.tr.t("access_dialog_title"))
+        self.resize(800, 470)
+        self.setMinimumSize(680, 390)
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #222222;
+                color: #ececec;
+            }
+            """
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(10)
+        hint_lbl = QLabel(self.tr.t("access_dialog_hint"))
+        hint_lbl.setWordWrap(True)
+        hint_lbl.setStyleSheet("color: #b0b0b0; font-size: 12px; background: transparent;")
+        top_row.addWidget(hint_lbl, 1)
+
+        if callable(on_refresh):
+            self.refresh_btn = SpinningRefreshButton(
+                size=CONTROL_H, icon_px=15, color="#3c3c3c", hover_color="#4c4c4c", radius=6
+            )
+            self.refresh_btn.setToolTip(self.tr.t("refresh_channels"))
+
+            def _handle_refresh() -> None:
+                self.refresh_btn.spin_once()
+                on_refresh()
+
+            self.refresh_btn.clicked.connect(_handle_refresh)
+            top_row.addWidget(self.refresh_btn)
+        root.addLayout(top_row)
+
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(12)
+        self.control_card = AccessListCard(
+            accent_color="#cfcfcf", btn_color="#3c3c3c", btn_hover="#4c4c4c"
+        )
+        self.admin_card = AccessListCard(
+            accent_color="#cfcfcf", btn_color="#3c3c3c", btn_hover="#4c4c4c"
+        )
+        cards_row.addWidget(self.control_card, 1)
+        cards_row.addWidget(self.admin_card, 1)
+        root.addLayout(cards_row, 1)
+
+        common = dict(
+            placeholder=self.tr.t("access_add_placeholder"),
+            add_tip=self.tr.t("access_add_btn"),
+            remove_tip=self.tr.t("access_remove_tip"),
+            role_lbl=self.tr.t("access_kind_role"),
+            user_lbl=self.tr.t("access_kind_user"),
+            empty_lbl=self.tr.t("access_empty"),
+            grp_roles=self.tr.t("access_group_roles"),
+            grp_users=self.tr.t("access_group_users"),
+            no_server_items=self.tr.t("access_no_server_items"),
+            invalid_msg=self.tr.t("access_invalid_id"),
+            error_title=self.tr.t("error"),
+        )
+        self.control_card.retranslate(title=self.tr.t("control_role"), **common)
+        self.admin_card.retranslate(title=self.tr.t("admin_role"), **common)
+
+        foot = QHBoxLayout()
+        foot.addStretch(1)
+        self.cancel_btn = ModernButton(
+            self.tr.t("access_btn_cancel"), color="#3a3a3a", hover_color="#4c4c4c", height=32
+        )
+        self.cancel_btn.clicked.connect(self.reject)
+        foot.addWidget(self.cancel_btn)
+
+        self.save_btn = ModernButton(
+            self.tr.t("access_btn_save"), color="#3c3c3c", hover_color="#4c4c4c", height=32, icon_name="check"
+        )
+        self.save_btn.clicked.connect(self.accept)
+        foot.addWidget(self.save_btn)
+        root.addLayout(foot)
+
+    def set_available_choices(self, roles: list[dict], members: list[dict]) -> None:
+        self.control_card.set_available_choices(roles, members)
+        self.admin_card.set_available_choices(roles, members)
+
+
 class ClickablePathLabel(QLabel):
     """Отображение пути без редактирования; клик открывает папку в проводнике."""
 
@@ -1159,8 +1797,8 @@ class MainWindow(QMainWindow):
 
         self.discord_enable_check.setText(self.tr.t("enable_discord"))
         self.enable_role_protection.setText(self.tr.t("enable_role_protection"))
-        self.control_role_label.setText(self.tr.t("control_role"))
-        self.admin_role_label.setText(self.tr.t("admin_role"))
+        self.configure_access_btn.setText(self.tr.t("access_configure_btn"))
+        self._update_access_summary_pills()
 
         self.auto_connect_check.setText(self.tr.t("enable_auto_connect"))
         self.select_server_label.setText(self.tr.t("select_server"))
@@ -2288,37 +2926,43 @@ class MainWindow(QMainWindow):
         tok_row.addWidget(self.token_input, 1)
         lay_disc.addLayout(tok_row)
 
+        self._active_access_dialog: Optional[AccessControlDialog] = None
+        roles_row = QHBoxLayout()
+        roles_row.setSpacing(8)
         self.enable_role_protection = StyledCheckBox(self.tr.t("enable_role_protection"))
         self.enable_role_protection.stateChanged.connect(self.on_setting_changed)
         self.enable_role_protection.stateChanged.connect(self.toggle_role_inputs)
         self.enable_role_protection.setStyleSheet(_cb_set)
-        lay_disc.addWidget(self.enable_role_protection)
+        roles_row.addWidget(self.enable_role_protection)
 
-        roles_row = QHBoxLayout()
-        roles_row.setSpacing(8)
-        self.control_role_label = QLabel(self.tr.t("control_role"))
-        self.control_role_label.setStyleSheet(_lbl_style)
-        roles_row.addWidget(self.control_role_label)
-        self.control_role_id_input = QLineEdit()
-        self.control_role_id_input.setFixedHeight(CONTROL_H)
-        self.control_role_id_input.setPlaceholderText("ID")
-        self.control_role_id_input.setMinimumWidth(68)
-        self.control_role_id_input.textChanged.connect(self.on_setting_changed)
-        self.control_role_id_input.setStyleSheet(_input_style)
-        roles_row.addWidget(self.control_role_id_input, 1)
+        _access_pill_style = """
+            QLabel {
+                color: #d8d8d8;
+                background-color: #363636;
+                border: 1px solid #4c4c4c;
+                border-radius: 10px;
+                font-size: 11.5px;
+                font-weight: 600;
+                padding: 2px 9px;
+            }
+            QLabel:disabled { color: #757575; background-color: #2d2d2d; border-color: #3c3c3c; }
+        """
+        self.access_ctrl_summary_pill = QLabel("")
+        self.access_ctrl_summary_pill.setStyleSheet(_access_pill_style)
+        roles_row.addWidget(self.access_ctrl_summary_pill)
 
-        roles_row.addSpacing(6)
-        self.admin_role_label = QLabel(self.tr.t("admin_role"))
-        self.admin_role_label.setStyleSheet(_lbl_style)
-        roles_row.addWidget(self.admin_role_label)
-        self.admin_role_id_input = QLineEdit()
-        self.admin_role_id_input.setFixedHeight(CONTROL_H)
-        self.admin_role_id_input.setPlaceholderText("ID")
-        self.admin_role_id_input.setMinimumWidth(68)
-        self.admin_role_id_input.textChanged.connect(self.on_setting_changed)
-        self.admin_role_id_input.setStyleSheet(_input_style)
-        roles_row.addWidget(self.admin_role_id_input, 1)
+        self.access_adm_summary_pill = QLabel("")
+        self.access_adm_summary_pill.setStyleSheet(_access_pill_style)
+        roles_row.addWidget(self.access_adm_summary_pill)
+        roles_row.addStretch(1)
+
+        self.configure_access_btn = ModernButton(
+            self.tr.t("access_configure_btn"), color="#3c3c3c", hover_color="#4c4c4c", height=CONTROL_H, icon_name="settings"
+        )
+        self.configure_access_btn.clicked.connect(self.open_access_control_dialog)
+        roles_row.addWidget(self.configure_access_btn)
         lay_disc.addLayout(roles_row)
+        self._update_access_summary_pills()
 
         _sep_dc = QFrame()
         _sep_dc.setFrameShape(QFrame.Shape.HLine)
@@ -2462,9 +3106,10 @@ class MainWindow(QMainWindow):
         lay_disc.addLayout(ec_action_row)
 
         self.empty_ch_hint_label = QLabel(self.tr.t("empty_ch_hint"))
-        self.empty_ch_hint_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.empty_ch_hint_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.empty_ch_hint_label.setContentsMargins(LABEL_COL_W + 8, 0, 0, 0)
         self.empty_ch_hint_label.setStyleSheet(
-            f"color: #969696; font-size: 11px; margin-left: {LABEL_COL_W + 8}px; background: transparent;"
+            "color: #969696; font-size: 11px; background: transparent;"
         )
         self.empty_ch_hint_label.setWordWrap(True)
         lay_disc.addWidget(self.empty_ch_hint_label)
@@ -2484,7 +3129,9 @@ class MainWindow(QMainWindow):
         self.follow_mode_combo.setCurrentIndex(self.config.follow_mode)
         self.follow_mode_combo.currentIndexChanged.connect(self.on_setting_changed)
         self.follow_mode_combo.setStyleSheet(_combo_style)
-        _compact_settings_combo(self.follow_mode_combo, min_w=190)
+        self.follow_mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.follow_mode_combo.setFixedHeight(CONTROL_H)
+        self.follow_mode_combo.setMinimumWidth(235)
         follow_row.addWidget(self.follow_mode_combo)
 
         self.follow_user_id_input = QLineEdit(self.config.follow_user_id)
@@ -2572,10 +3219,78 @@ class MainWindow(QMainWindow):
         main_splitter.setStretchFactor(1, 1)
         main_splitter.setSizes([375, 765])
 
+    def _collect_available_access_choices(self) -> tuple[list[dict], list[dict]]:
+        guilds = getattr(self, "guilds_data", []) or []
+        selected_gid = self.server_combo.currentData() if hasattr(self, "server_combo") else None
+        target_guilds = [g for g in guilds if g.get("id") == selected_gid] if selected_gid else guilds
+        if not target_guilds:
+            target_guilds = guilds
+        multi = len(target_guilds) > 1
+        roles: list[dict] = []
+        members_by_id: dict[int, dict] = {}
+        for g in target_guilds:
+            g_name = g.get("name", "") if multi else ""
+            for r in g.get("roles", []):
+                roles.append({**r, "guild": g_name})
+            for m in g.get("members", []):
+                uid = int(m["id"])
+                if uid not in members_by_id:
+                    members_by_id[uid] = dict(m)
+        members = sorted(members_by_id.values(), key=lambda x: str(x.get("name", "")).lower())
+        return roles, members
+
+    def _update_access_summary_pills(self) -> None:
+        if not hasattr(self, "access_ctrl_summary_pill"):
+            return
+        ctrl_n = len(self.config.control_role_ids) + len(self.config.control_user_ids)
+        adm_n = len(self.config.admin_role_ids) + len(self.config.admin_user_ids)
+        self.access_ctrl_summary_pill.setText(self.tr.t("access_summary_control").format(ctrl_n))
+        self.access_adm_summary_pill.setText(self.tr.t("access_summary_admin").format(adm_n))
+
+    def _refresh_access_choices(self) -> None:
+        dlg = getattr(self, "_active_access_dialog", None)
+        if dlg is not None:
+            roles, members = self._collect_available_access_choices()
+            dlg.set_available_choices(roles, members)
+
+    def open_access_control_dialog(self) -> None:
+        roles, members = self._collect_available_access_choices()
+        dlg = AccessControlDialog(
+            self.tr,
+            parent=self,
+            on_refresh=self.refresh_channels_list if (self.bot_thread and self.bot_thread.is_running) else None,
+        )
+        dlg.set_available_choices(roles, members)
+        dlg.control_card.set_entries(
+            self.config.control_role_ids, self.config.control_user_ids, self.config.access_labels
+        )
+        dlg.admin_card.set_entries(
+            self.config.admin_role_ids, self.config.admin_user_ids, self.config.access_labels
+        )
+        self._active_access_dialog = dlg
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                ctrl_roles, ctrl_users, ctrl_labels = dlg.control_card.get_entries()
+                adm_roles, adm_users, adm_labels = dlg.admin_card.get_entries()
+                self.config.control_role_ids = ctrl_roles
+                self.config.control_user_ids = ctrl_users
+                self.config.admin_role_ids = adm_roles
+                self.config.admin_user_ids = adm_users
+                merged_labels = dict(self.config.access_labels or {})
+                merged_labels.update(ctrl_labels)
+                merged_labels.update(adm_labels)
+                active_ids = {str(x) for x in (ctrl_roles + ctrl_users + adm_roles + adm_users)}
+                self.config.access_labels = {k: v for k, v in merged_labels.items() if k in active_ids}
+                self._update_access_summary_pills()
+                self.save_settings()
+        finally:
+            self._active_access_dialog = None
+
     def toggle_role_inputs(self) -> None:
         enabled = self.enable_role_protection.isChecked()
-        self.control_role_id_input.setEnabled(enabled)
-        self.admin_role_id_input.setEnabled(enabled)
+        self.configure_access_btn.setEnabled(enabled)
+        self.access_ctrl_summary_pill.setEnabled(enabled)
+        self.access_adm_summary_pill.setEnabled(enabled)
 
     def _item_track_path(self, item: QListWidgetItem) -> str:
         if not item:
@@ -2965,6 +3680,7 @@ class MainWindow(QMainWindow):
         self.voice_channel_combo.blockSignals(False)
         self.text_channel_combo.blockSignals(False)
         self.refresh_channels_btn.setEnabled(True)
+        self._refresh_access_choices()
 
     def update_channel_combos(self) -> None:
         guild_id = self.server_combo.currentData()
@@ -3002,6 +3718,7 @@ class MainWindow(QMainWindow):
         self.voice_channel_combo.blockSignals(False)
         self.text_channel_combo.blockSignals(False)
         self.update_channel_status()
+        self._refresh_access_choices()
 
     def on_server_changed(self, _index: int) -> None:
         if not self.settings_loaded:
@@ -3612,19 +4329,7 @@ class MainWindow(QMainWindow):
                 self.bot_thread.on_autoplay_settings_changed_from_gui(reset_temp=mode_or_exclude_changed)
 
         self.config.role_control_enabled = self.enable_role_protection.isChecked()
-        ctrl_txt = self.control_role_id_input.text().strip()
-        try:
-            self.config.control_role_id = int(ctrl_txt) if ctrl_txt else None
-        except ValueError:
-            self.config.control_role_id = None
-            QMessageBox.warning(self, self.tr.t("error"), self.tr.t("invalid_role_id"))
-
-        adm_txt = self.admin_role_id_input.text().strip()
-        try:
-            self.config.admin_role_id = int(adm_txt) if adm_txt else None
-        except ValueError:
-            self.config.admin_role_id = None
-            QMessageBox.warning(self, self.tr.t("error"), self.tr.t("invalid_role_id"))
+        self._update_access_summary_pills()
 
         self.config.auto_connect_enabled = self.auto_connect_check.isChecked()
         self.config.web_enabled = self.web_enable_check.isChecked()
@@ -3685,12 +4390,11 @@ class MainWindow(QMainWindow):
             self.autostart_check,
             self.show_album_art_check,
             self.wallpaper_enable_check,
+            self.web_wallpaper_enable_check,
             self.exclude_repeats_check,
             self.normalize_audio_check,
             self.restore_session_check,
             self.enable_role_protection,
-            self.control_role_id_input,
-            self.admin_role_id_input,
             self.auto_connect_check,
             self.server_combo,
             self.voice_channel_combo,
@@ -3730,14 +4434,15 @@ class MainWindow(QMainWindow):
         self.show_album_art_check.setChecked(self.config.show_album_art)
         self.wallpaper_enable_check.setChecked(self.config.wallpaper_enabled)
         self.wallpaper_path_display.setText(self.config.wallpaper_path or "")
+        self.web_wallpaper_enable_check.setChecked(self.config.web_wallpaper_enabled)
+        self.web_wallpaper_path_display.setText(self.config.web_wallpaper_path or "")
         self.startup_song_path_display.setText(self.config.startup_song_path or "")
         self.exclude_repeats_check.setChecked(self.config.exclude_repeats)
         self.normalize_audio_check.setChecked(self.config.normalize_audio)
         self.restore_session_check.setChecked(self.config.restore_session)
 
         self.enable_role_protection.setChecked(self.config.role_control_enabled)
-        self.control_role_id_input.setText(str(self.config.control_role_id) if self.config.control_role_id else "")
-        self.admin_role_id_input.setText(str(self.config.admin_role_id) if self.config.admin_role_id else "")
+        self._update_access_summary_pills()
         self.toggle_role_inputs()
 
         self.web_enable_check.setChecked(self.config.web_enabled)

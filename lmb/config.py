@@ -7,6 +7,27 @@ from lmb.paths import CONFIG_FILE, find_ffmpeg, resource_path
 VALID_EMPTY_ACTIONS = ("none", "pause", "sleep", "disconnect")
 
 
+def _normalize_id_list(raw) -> list[int]:
+    if raw is None:
+        return []
+    if isinstance(raw, (int, str)):
+        raw = [raw]
+    result: list[int] = []
+    seen: set[int] = set()
+    if isinstance(raw, (list, tuple, set)):
+        for val in raw:
+            if val is None or val == "":
+                continue
+            try:
+                num = int(val)
+            except (TypeError, ValueError):
+                continue
+            if num > 0 and num not in seen:
+                seen.add(num)
+                result.append(num)
+    return result
+
+
 def resolve_config_path(filename: str = CONFIG_FILE) -> str:
     if os.path.isabs(filename):
         return filename
@@ -36,8 +57,11 @@ class BotConfig:
         self.web_wallpaper_enabled = False
         self.web_wallpaper_path = ""
         self.role_control_enabled = False
-        self.control_role_id = None
-        self.admin_role_id = None
+        self.control_role_ids: list[int] = []
+        self.admin_role_ids: list[int] = []
+        self.control_user_ids: list[int] = []
+        self.admin_user_ids: list[int] = []
+        self.access_labels: dict[str, str] = {}
         self.web_enabled = False
         self.web_port = 8080
         self.web_pin = ""
@@ -51,6 +75,22 @@ class BotConfig:
         self.follow_user_id = ""
         self.normalize_audio = False
         self.restore_session = False
+
+    @property
+    def control_role_id(self):
+        return self.control_role_ids[0] if self.control_role_ids else None
+
+    @control_role_id.setter
+    def control_role_id(self, value) -> None:
+        self.control_role_ids = _normalize_id_list(value)
+
+    @property
+    def admin_role_id(self):
+        return self.admin_role_ids[0] if self.admin_role_ids else None
+
+    @admin_role_id.setter
+    def admin_role_id(self, value) -> None:
+        self.admin_role_ids = _normalize_id_list(value)
 
     def to_dict(self) -> dict:
         return {
@@ -76,6 +116,13 @@ class BotConfig:
             "role_control_enabled": bool(self.role_control_enabled),
             "control_role_id": self.control_role_id,
             "admin_role_id": self.admin_role_id,
+            "control_role_ids": _normalize_id_list(self.control_role_ids),
+            "admin_role_ids": _normalize_id_list(self.admin_role_ids),
+            "control_user_ids": _normalize_id_list(self.control_user_ids),
+            "admin_user_ids": _normalize_id_list(self.admin_user_ids),
+            "access_labels": {
+                str(k): str(v) for k, v in (self.access_labels or {}).items() if str(k).strip() and str(v).strip()
+            },
             "web_enabled": bool(self.web_enabled),
             "web_port": int(self.web_port),
             "web_pin": str(self.web_pin or "").strip(),
@@ -152,8 +199,22 @@ class BotConfig:
             self.web_wallpaper_enabled = bool(data.get("web_wallpaper_enabled", False))
             self.web_wallpaper_path = data.get("web_wallpaper_path", "")
             self.role_control_enabled = bool(data.get("role_control_enabled", False))
-            self.control_role_id = data.get("control_role_id", None)
-            self.admin_role_id = data.get("admin_role_id", None)
+            ctrl_roles = _normalize_id_list(data.get("control_role_ids"))
+            if not ctrl_roles and data.get("control_role_id") is not None:
+                ctrl_roles = _normalize_id_list(data.get("control_role_id"))
+            self.control_role_ids = ctrl_roles
+            adm_roles = _normalize_id_list(data.get("admin_role_ids"))
+            if not adm_roles and data.get("admin_role_id") is not None:
+                adm_roles = _normalize_id_list(data.get("admin_role_id"))
+            self.admin_role_ids = adm_roles
+            self.control_user_ids = _normalize_id_list(data.get("control_user_ids"))
+            self.admin_user_ids = _normalize_id_list(data.get("admin_user_ids"))
+            raw_labels = data.get("access_labels")
+            self.access_labels = (
+                {str(k): str(v) for k, v in raw_labels.items() if str(k).strip() and str(v).strip()}
+                if isinstance(raw_labels, dict)
+                else {}
+            )
             self.web_enabled = bool(data.get("web_enabled", False))
             self.web_port = int(data.get("web_port", 8080))
             self.web_pin = str(data.get("web_pin", "")).strip()

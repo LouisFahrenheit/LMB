@@ -1068,6 +1068,105 @@ class SleepStateMachineTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await bt._web_server.stop()
 
+    def test_multi_role_user_access_config_checks_and_widget(self):
+        import json
+        from types import SimpleNamespace
+        from PyQt6.QtWidgets import QApplication
+        from lmb.bot_service import member_has_roles
+        from lmb.gui import AccessListCard
+
+        # 1. Legacy single-ID migration + multi-list persistence
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_file = os.path.join(tmp, "legacy.json")
+            with open(legacy_file, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "role_control_enabled": True,
+                        "control_role_id": 111,
+                        "admin_role_id": 222,
+                    },
+                    fh,
+                )
+            cfg = BotConfig()
+            self.assertTrue(cfg.load_from_file(legacy_file))
+            self.assertEqual(cfg.control_role_ids, [111])
+            self.assertEqual(cfg.admin_role_ids, [222])
+            self.assertEqual(cfg.control_role_id, 111)
+            self.assertEqual(cfg.admin_role_id, 222)
+
+            cfg.control_role_ids = [111, 333]
+            cfg.control_user_ids = [444]
+            cfg.admin_role_ids = [222, 555]
+            cfg.admin_user_ids = [666]
+            cfg.access_labels = {"111": "@DJ", "666": "Owner"}
+            saved_file = os.path.join(tmp, "new.json")
+            self.assertTrue(cfg.save_to_file(saved_file))
+
+            reloaded = BotConfig()
+            self.assertTrue(reloaded.load_from_file(saved_file))
+            self.assertEqual(reloaded.control_role_ids, [111, 333])
+            self.assertEqual(reloaded.control_user_ids, [444])
+            self.assertEqual(reloaded.admin_role_ids, [222, 555])
+            self.assertEqual(reloaded.admin_user_ids, [666])
+            self.assertEqual(reloaded.access_labels["111"], "@DJ")
+
+        # 2. member_has_roles checks multiple roles and user IDs
+        bot_stub = SimpleNamespace(config=reloaded)
+        guild_stub = MagicMock()
+        mk_member = lambda uid, rids: SimpleNamespace(
+            id=uid, roles=[SimpleNamespace(id=r) for r in rids]
+        )
+        # Patch isinstance check by passing guild.get_member returning our member stub
+        def _check(uid, rids, check_admin):
+            m = mk_member(uid, rids)
+            guild_stub.get_member.return_value = m
+            return member_has_roles(m, guild_stub, bot_stub, reloaded.control_role_id, reloaded.admin_role_id, check_admin=check_admin)
+
+        self.assertTrue(_check(666, [], check_admin=True))
+        self.assertTrue(_check(666, [], check_admin=False))
+        self.assertTrue(_check(999, [555], check_admin=True))
+        self.assertTrue(_check(444, [], check_admin=False))
+        self.assertFalse(_check(444, [], check_admin=True))
+        self.assertTrue(_check(999, [333], check_admin=False))
+        self.assertFalse(_check(999, [333], check_admin=True))
+        self.assertFalse(_check(999, [777], check_admin=False))
+
+        # 3. AccessControlDialog + AccessListCard add/dedup/remove flow (dropdown + manual ID)
+        from lmb.gui import AccessControlDialog
+
+        app = QApplication.instance() or QApplication([])
+        dlg = AccessControlDialog(Translator("ru"))
+        dlg.set_available_choices(
+            roles=[{"id": 1001, "name": "DJ", "color": "#2196f3"}],
+            members=[{"id": 2002, "name": "Alice", "username": "alice"}],
+        )
+        card = dlg.control_card
+        # Select role from dropdown
+        card._combo.setCurrentIndex(1)
+        card._on_add_clicked()
+        # Add member by manual numeric ID (auto-resolves known member!)
+        card._combo.setEditText("2002")
+        card._on_add_clicked()
+        # Add unknown manual ID (stored with auto-ID badge, works for both role and user)
+        card._combo.setEditText("3003")
+        card._on_add_clicked()
+        # Duplicate ignored
+        card._combo.setEditText("1001")
+        card._on_add_clicked()
+
+        r_ids, u_ids, labels = card.get_entries()
+        self.assertEqual(r_ids, [1001, 3003])
+        self.assertEqual(u_ids, [2002])
+        self.assertEqual(labels["1001"], "@DJ")
+        self.assertEqual(labels["2002"], "Alice")
+
+        card._remove_entry("user", 2002)
+        r_ids2, u_ids2, _ = card.get_entries()
+        self.assertEqual(r_ids2, [1001, 3003])
+        self.assertEqual(u_ids2, [])
+        dlg.close()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
