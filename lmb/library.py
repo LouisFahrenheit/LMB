@@ -7,6 +7,27 @@ def _fallback_name(file_path: str) -> str:
     return os.path.splitext(os.path.basename(file_path))[0]
 
 
+def _fix_tag_encoding(value: Optional[str]) -> Optional[str]:
+    """Исправляет кириллицу в ID3-тегах, прочитанных как Latin-1 вместо CP1251."""
+    if not value:
+        return value
+    text = value.strip()
+    if not text or any("\u0400" <= ch <= "\u04ff" for ch in text):
+        return text or None
+    high = [ch for ch in text if ord(ch) > 0x7F]
+    if not high:
+        return text
+    try:
+        raw = text.encode("latin1")
+        candidate = raw.decode("cp1251")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+    cyr_count = sum(1 for ch in candidate if "\u0400" <= ch <= "\u04ff")
+    if cyr_count >= 2 and (cyr_count / len(high)) >= 0.7:
+        return candidate.strip()
+    return text
+
+
 def read_audio_tags(file_path: str) -> dict:
     """Читает теги и длительность за один проход (taglib с резервом на mutagen для длительности)."""
     title = None
@@ -20,9 +41,9 @@ def read_audio_tags(file_path: str) -> dict:
             t_list = song.tags.get("TITLE")
             a_list = song.tags.get("ARTIST")
             al_list = song.tags.get("ALBUM")
-            title = t_list[0].strip() if t_list and t_list[0] else None
-            artist = a_list[0].strip() if a_list and a_list[0] else None
-            album = al_list[0].strip() if al_list and al_list[0] else None
+            title = _fix_tag_encoding(t_list[0]) if t_list and t_list[0] else None
+            artist = _fix_tag_encoding(a_list[0]) if a_list and a_list[0] else None
+            album = _fix_tag_encoding(al_list[0]) if al_list and al_list[0] else None
             if getattr(song, "length", None):
                 duration = max(0, int(song.length))
     except Exception:

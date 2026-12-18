@@ -1167,6 +1167,17 @@ class SleepStateMachineTests(unittest.IsolatedAsyncioTestCase):
         dlg.close()
         app.processEvents()
 
+    def test_fix_tag_encoding_cp1251_mojibake(self):
+        from lmb.library import _fix_tag_encoding
+
+        mojibake_title = "Во мраке ночи".encode("cp1251").decode("latin1")
+        self.assertEqual(_fix_tag_encoding(mojibake_title), "Во мраке ночи")
+        self.assertEqual(_fix_tag_encoding("Во мраке ночи"), "Во мраке ночи")
+        self.assertEqual(_fix_tag_encoding("Café"), "Café")
+        self.assertEqual(_fix_tag_encoding("Beyoncé"), "Beyoncé")
+        self.assertEqual(_fix_tag_encoding("Rammstein"), "Rammstein")
+        self.assertIsNone(_fix_tag_encoding("   "))
+
 
 if __name__ == "__main__":
     unittest.main()
